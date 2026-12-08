@@ -1,4 +1,5 @@
 #include "app.h"
+#include "dialog.h"
 #include "settings.h"
 #include <stdarg.h>
 
@@ -216,6 +217,11 @@ Scale ScaleFromDpi(UINT dpi) {
     return s;
 }
 int S(int v) { return MulDiv(v, g_scale.num, g_scale.den); }
+POINT ToLogical(POINT p) {
+    POINT r = { static_cast<int>(static_cast<int64_t>(p.x) * g_scale.den / g_scale.num),
+                static_cast<int>(static_cast<int64_t>(p.y) * g_scale.den / g_scale.num) };
+    return r;
+}
 
 SYSTEMTIME now() {
     if (g_opt.fixed_time)
@@ -266,7 +272,7 @@ void Log(const wchar_t* fmt, ...) {
 }
 
 int MsgBox(HWND owner, i18n::StrId text, i18n::StrId caption, UINT type) {
-    return MessageBoxW(owner, i18n::Tr(text), i18n::Tr(caption), type);
+    return MessageDlg(owner, i18n::Tr(text), i18n::Tr(caption), type);
 }
 
 }  // namespace app

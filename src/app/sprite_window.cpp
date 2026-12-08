@@ -103,7 +103,7 @@ LRESULT SpriteWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         if (buf_.empty())
             return HTNOWHERE;
         if (p.x >= 0 && p.y >= 0 && p.x < buf_.width() && p.y < buf_.height() && buf_.opaque(p.x, p.y))
-            return OnHitTest(ToLogical(p));
+            return OnHitTest(app::ToLogical(p));
         return HTTRANSPARENT;
     }
     case WM_CONTEXTMENU: {                  // right click on a pixel an accessory answers HTCLIENT for
@@ -216,13 +216,6 @@ LRESULT SpriteWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd_, msg, wp, lp);
 }
 
-POINT SpriteWindow::ToLogical(POINT p) {
-    const Scale& s = app::scale();
-    POINT r = { static_cast<int>(static_cast<int64_t>(p.x) * s.den / s.num),
-                static_cast<int>(static_cast<int64_t>(p.y) * s.den / s.num) };
-    return r;
-}
-
 void SpriteWindow::Resize(int logical_w, int logical_h) {
     logical_w_ = logical_w;
     logical_h_ = logical_h;
@@ -249,22 +242,11 @@ void SpriteWindow::Present() {
         DumpFrame();
 }
 
-// "YKD1" + uint32 width + uint32 height + width*height premultiplied BGRA pixels, top-down.  The screenshot
-// harness reads it to review a frame with its real alpha (PrintWindow flattens transparency to black).
-// Written to a temp file and renamed, so a reader never sees a half-written frame.
+// The screenshot harness reads the composed frame with its real alpha from this file
+// (PrintWindow flattens transparency to black).
 void SpriteWindow::DumpFrame() const {
-    if (buf_.empty())
-        return;
-    const std::wstring part = app::opt().dump + L".part";
-    FILE* f = _wfopen(part.c_str(), L"wb");
-    if (!f)
-        return;
-    const uint32_t w = static_cast<uint32_t>(buf_.width()), h = static_cast<uint32_t>(buf_.height());
-    bool ok = fwrite("YKD1", 1, 4, f) == 4 && fwrite(&w, 4, 1, f) == 1 && fwrite(&h, 4, 1, f) == 1
-              && fwrite(buf_.bytes(), 4, static_cast<size_t>(w) * h, f) == static_cast<size_t>(w) * h;
-    ok = (fclose(f) == 0) && ok;
-    if (ok)
-        MoveFileExW(part.c_str(), app::opt().dump.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!buf_.empty())
+        gdi::write_frame_dump(app::opt().dump.c_str(), buf_);
 }
 
 void SpriteWindow::SetTopmost(bool on) {

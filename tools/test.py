@@ -111,8 +111,21 @@ def test_golden_calendar():
     return ("PASS" if rc == 0 else "FAIL"), out
 
 
+def test_memo_store():
+    """The calendars' memo files: the format round trip, the files, the import of the original's
+    <yyyy><mm>.dat, and what the emulator recorded of the original's own file handling."""
+    bin_dir, inc_dir, env = toolchain_env()
+    built = console_exe(bin_dir, env, "calendar_memo_runner",
+                        ["tests/calendar_memo_runner.cpp", "src/accessories/calendar_memo.cpp"])
+    if isinstance(built, tuple):
+        return "FAIL", built[1]
+    rc, out = run([str(built), str(ROOT / "tests" / "golden" / "calendar_grids.txt")], env)
+    return ("PASS" if rc == 0 else "FAIL"), out
+
+
 TESTS = [("emu.selftest", test_emu_selftest), ("golden.analog_hands", test_golden_analog),
          ("golden.digital_frames", test_golden_digital), ("golden.calendar", test_golden_calendar),
+         ("memo.store", test_memo_store),
          ("i18n.detect", test_i18n_detect)]
 
 

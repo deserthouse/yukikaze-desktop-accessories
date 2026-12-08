@@ -53,6 +53,9 @@ WINGDIAPI BOOL WINAPI TransparentBlt(HDC, int, int, int, int, HDC, int, int, int
 #ifndef WM_DPICHANGED
 #define WM_DPICHANGED 0x02E0
 #endif
+#ifndef SS_EDITCONTROL
+#define SS_EDITCONTROL 0x2000L                       // a static that wraps its text like an edit control
+#endif
 #ifndef NIF_SHOWTIP
 #define NIF_SHOWTIP 0x80
 #endif

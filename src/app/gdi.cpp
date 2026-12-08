@@ -504,4 +504,23 @@ void draw_to_hdc(HDC hdc, const Bitmap32& src, int x, int y) {
     AlphaBlend(hdc, x, y, src.width(), src.height(), src.dc(), 0, 0, src.width(), src.height(), bf);
 }
 
+bool write_frame_dump(const wchar_t* path, const Bitmap32& frame) {
+    if (frame.empty())
+        return false;
+    const std::wstring part = std::wstring(path) + L".part";
+    FILE* f = _wfopen(part.c_str(), L"wb");
+    if (!f)
+        return false;
+    const uint32_t w = static_cast<uint32_t>(frame.width()), h = static_cast<uint32_t>(frame.height());
+    // A serial after the pixels: the harness can then tell a frame written anew from the previous one
+    // still on disk - it never sees a half-written file, but two equal frames look alike.
+    static uint32_t serial = 0;
+    const uint32_t s = ++serial;
+    bool ok = fwrite("YKD1", 1, 4, f) == 4 && fwrite(&w, 4, 1, f) == 1 && fwrite(&h, 4, 1, f) == 1
+              && fwrite(frame.bytes(), 4, static_cast<size_t>(w) * h, f) == static_cast<size_t>(w) * h
+              && fwrite(&s, 4, 1, f) == 1;
+    ok = (fclose(f) == 0) && ok;
+    return ok && MoveFileExW(part.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+
 }  // namespace gdi

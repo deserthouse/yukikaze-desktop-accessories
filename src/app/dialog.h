@@ -41,6 +41,13 @@ INT_PTR RunDialog(const DialogTemplate& tpl, HWND owner, DLGPROC proc, LPARAM pa
 // Creates a modeless one.
 HWND CreateModeless(const DialogTemplate& tpl, HWND owner, DLGPROC proc, LPARAM param);
 
+// The app's own message box.  (On current Windows the system MessageBox keeps its button captions in
+// the system's language whatever the thread's UI language is - a Japanese or English UI would show
+// Chinese buttons - so messages are dialogs of our own, laid out from their text.)  `kind` takes the
+// MessageBox constants: one of MB_ICONERROR / MB_ICONWARNING / MB_ICONQUESTION / MB_ICONINFORMATION,
+// one of MB_OK / MB_OKCANCEL / MB_YESNO, and MB_DEFBUTTON2.  -> IDOK, IDCANCEL, IDYES or IDNO.
+int MessageDlg(HWND owner, const wchar_t* text, const wchar_t* caption, UINT kind);
+
 // Localized UI font for the current language (first installed face of a per-language preference list).
 void UiFont(const wchar_t** face, int* point_size);
 bool FontInstalled(const wchar_t* face);

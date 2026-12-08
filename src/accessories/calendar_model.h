@@ -69,6 +69,15 @@ int BuildFrame(const Layout& layout, const Month& month, int today_year, int tod
 // The memo window's paper and its printed date; -> number of blits.
 int BuildMemoFrame(int year, int month, int day, Blit* out);
 
+// ---- the memo window (the original's "memo"): the paper of BuildMemoFrame, an edit, two buttons
+struct MemoLayout {
+    int w, h;
+    Rect edit;                                    // the multi-line edit
+    Button button[2];                             // kMemoSave, kMemoExit; images in the memo button sheet
+};
+enum { kMemoSave = 1010, kMemoExit = 1011, kMemoEdit = 1012 };
+const MemoLayout& MemoLayoutOf();                // the same for both calendars
+
 int ButtonAt(const Layout& layout, int x, int y);                         // button id, or 0
 // Inside the rectangle of the 42 cells.  The originals' click rectangle was wider: a strip right of
 // the last column and one row below the grid fell into cells 42..48, past their 42-cell array, where

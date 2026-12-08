@@ -58,7 +58,6 @@ protected:
     virtual int icon_res_id() const = 0;             // IDR_<MODULE>_ICON
 
     void set_section(const wchar_t* s) { section_ = s; }
-    static POINT ToLogical(POINT physical);           // client pixels -> logical pixels (hit testing)
     void RestorePosition(POINT default_logical);
     void RestorePositionPx(POINT default_physical);   // default anchored to the screen, not to the scale
     void SavePosition();

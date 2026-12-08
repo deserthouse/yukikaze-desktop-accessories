@@ -1,16 +1,20 @@
 #include "calendar.h"
+#include "../app/dialog.h"
 #include "calendar_art.h"
+#include "calendar_memo.h"
+#include "calendar_memo_window.h"
 
 namespace {
 
-enum { kMenuExit = 40001, kTimerToday = 1 };      // the menu id is the original's
+enum { kMenuExit = 40001, kMenuImport = 40002, kTimerToday = 1 };   // the exit id is the original's
 const UINT kTodayPeriodMs = 30000;                // how often "today" is read again (the original read it once)
+const UINT kRunImport = WM_APP + 2;               // the screenshot harness's stand-in for the menu's import
 
 }  // namespace
 
 Calendar::Calendar(int variant)
-    : variant_(variant), layout_(calendar::LayoutOf(variant)), today_year_(0), today_month_(0), today_day_(0),
-      sel_year_(0), sel_month_(0), sel_day_(0), pressed_id_(0), pressed_over_(false) {
+    : variant_(variant), layout_(calendar::LayoutOf(variant)), month_(), today_year_(0), today_month_(0),
+      today_day_(0), sel_year_(0), sel_month_(0), sel_day_(0) {
 }
 
 Calendar::~Calendar() {
@@ -103,7 +107,7 @@ void Calendar::Compose() {
     // the five buttons, which the original kept as owner-drawn child windows over the plate
     for (int i = 0; i < 5; i++) {
         const calendar::Button& b = layout_.button[i];
-        const bool pressed = b.id == pressed_id_ && pressed_over_;
+        const bool pressed = press_.looks_pressed(b.id);
         Draw(b.rect.x, b.rect.y, b.rect.w, b.rect.h, plaque_, pressed ? b.pressed_x : b.normal_x,
              pressed ? b.pressed_y : b.normal_y, calendar::kRopSrcCopy);
     }
@@ -137,11 +141,24 @@ void Calendar::OnCreated() {
     SetTimerMs(kTimerToday, kTodayPeriodMs);
     Compose();
     RenderFrame();
+    // The screenshot harness: "--show import=<folder>" does what the tray menu's import does after the
+    // pick.  (The Open dialog needs a foreground window, which a private desktop has none of.)
+    if (app::opt().show.compare(0, 7, L"import=") == 0) {
+        show_import_ = app::opt().show.substr(7);
+        PostMessageW(hwnd(), kRunImport, 0, 0);
+    }
+}
+
+void Calendar::OnDestroy() {
+    // The pad goes first, and takes the opportunity to save what is on it.
+    memo_.reset();
 }
 
 void Calendar::OnScaleChanged() {
     if (!plate_.empty())
         Resize(layout_.plate_w, layout_.plate_h);
+    if (memo_)
+        memo_->ScaleChanged();
 }
 
 void Calendar::OnPaint(gdi::Bitmap32& target) {
@@ -169,12 +186,16 @@ void Calendar::OnTimer(int id) {
 }
 
 void Calendar::OnBuildMenu(HMENU menu, POINT /*screen*/) {
+    AppendMenuW(menu, MF_STRING, kMenuImport, i18n::Tr(i18n::S_calendar_import_memos));
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, kMenuExit, i18n::Tr(i18n::S_common_exit));
 }
 
 void Calendar::OnCommand(int id) {
     if (id == kMenuExit)
         Close();
+    else if (id == kMenuImport)
+        ImportMemos();
 }
 
 // The original's rule: the day grid takes clicks, the rest of the plate is dragged by.  Here the grid
@@ -187,12 +208,22 @@ int Calendar::OnHitTest(POINT logical) {
 
 bool Calendar::OnMessage(UINT msg, WPARAM, LPARAM lp, LRESULT* result) {
     POINT at = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-    const POINT p = ToLogical(at);
+    const POINT p = app::ToLogical(at);
     switch (msg) {
+    case kRunImport:                                   // the screenshot harness (see OnCreated)
+        ImportFolder(show_import_);
+        *result = 0;
+        return true;
+    case kMemoClosedMessage:                            // the pad's EXIT: the day is no longer selected
+        sel_year_ = sel_month_ = sel_day_ = 0;
+        memo_.reset();
+        Compose();
+        RenderFrame();
+        *result = 0;
+        return true;
     case WM_LBUTTONDOWN:
-        pressed_id_ = calendar::ButtonAt(layout_, p.x, p.y);
-        if (pressed_id_) {                              // the button shows pressed until it is released
-            pressed_over_ = true;
+        press_.down(calendar::ButtonAt(layout_, p.x, p.y));
+        if (press_.pressed()) {                         // the button shows pressed until it is released
             SetCapture(hwnd());
             Compose();
             RenderFrame();
@@ -202,32 +233,26 @@ bool Calendar::OnMessage(UINT msg, WPARAM, LPARAM lp, LRESULT* result) {
         *result = 0;
         return true;
     case WM_MOUSEMOVE:
-        if (pressed_id_) {                              // a pressed button follows the cursor, like a real one
-            const bool over = calendar::ButtonAt(layout_, p.x, p.y) == pressed_id_;
-            if (over != pressed_over_) {
-                pressed_over_ = over;
-                Compose();
-                RenderFrame();
-            }
+        if (press_.move(calendar::ButtonAt(layout_, p.x, p.y))) {   // a pressed button follows the cursor, like a real one
+            Compose();
+            RenderFrame();
         }
         return false;
     case WM_LBUTTONUP:
-        if (pressed_id_) {
-            const int id = pressed_id_;
-            const bool over = pressed_over_;
-            pressed_id_ = 0;
+        if (press_.pressed()) {
+            const int id = press_.up();                 // 0 = the cursor had left the button
             ReleaseCapture();
             Compose();
             RenderFrame();
-            if (over)
+            if (id)
                 Press(id);
             *result = 0;
             return true;
         }
         return false;
     case WM_CAPTURECHANGED:                             // the capture was taken away mid-press
-        if (pressed_id_) {
-            pressed_id_ = 0;
+        if (press_.pressed()) {
+            press_.cancel();
             Compose();
             RenderFrame();
         }
@@ -267,4 +292,60 @@ void Calendar::SelectDay(int day) {
     sel_day_ = day;
     Compose();
     RenderFrame();
+    // A day's cell opens the memo pad on it.  An empty cell only empties the selection; the pad, if
+    // open, stays as it is.
+    if (!day)
+        return;
+    if (!memo_) {
+        memo_.reset(new MemoWindow(hwnd(), variant_));
+        if (!memo_->valid()) {
+            memo_.reset();
+            return;
+        }
+    }
+    memo_->ShowDay(sel_year_, sel_month_, day);
+}
+
+// The tray menu's import: the user points at one of the 2003 version's memo files, and every
+// <yyyy><mm>.dat beside it is converted.  The files themselves are not touched.
+void Calendar::ImportMemos() {
+    std::wstring filter = i18n::Tr(i18n::S_calendar_import_memo_files);
+    filter.append(L" (*.dat)\0*.dat\0", 15);          // (a literal with a NUL in it would stop at the NUL)
+    filter += i18n::Tr(i18n::S_calendar_import_all_files);
+    filter.append(L" (*.*)\0*.*\0", 11);
+    filter.push_back(L'\0');
+    wchar_t file[MAX_PATH] = L"";
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd();
+    ofn.lpstrFilter = filter.c_str();
+    ofn.lpstrTitle = i18n::Tr(i18n::S_calendar_import_pick);
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+    if (!GetOpenFileNameW(&ofn))
+        return;
+    std::wstring folder(file);
+    const size_t slash = folder.find_last_of(L"\\/");
+    if (slash == std::wstring::npos)
+        folder = L".";
+    else
+        folder.erase(slash);
+    ImportFolder(folder);
+}
+
+// After the pick: every <yyyy><mm>.dat in the folder is converted, the outcome is shown, and the pad
+// reads its month again.
+void Calendar::ImportFolder(const std::wstring& from) {
+    const int count = calendar_memo::ImportLegacyFolder(from, settings::dir());
+    if (count > 0) {
+        app::MessageDlg(hwnd(), i18n::Fmt(i18n::S_calendar_import_done, count).c_str(), i18n::Tr(i18n::S_calendar_import_title),
+                        MB_ICONINFORMATION | MB_OK);
+    } else {
+        app::MsgBox(hwnd(), count < 0 ? i18n::S_calendar_import_failed : i18n::S_calendar_import_none,
+                    i18n::S_calendar_import_title, MB_ICONWARNING | MB_OK);
+    }
+    if (memo_)
+        memo_->Reload();
 }

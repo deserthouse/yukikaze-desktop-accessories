@@ -158,4 +158,10 @@ private:
 // Paints a premultiplied surface onto an arbitrary DC (screenshots, thumbnails).
 void draw_to_hdc(HDC hdc, const Bitmap32& src, int x, int y);
 
+// A composed frame with its real alpha for the screenshot harness: "YKD1" + u32 width + u32 height +
+// width*height premultiplied BGRA pixels, top-down, then a u32 serial that counts the frames written
+// in this process.  Written to a temporary file and renamed, so a reader never sees a half-written
+// frame.  -> false if the file could not be written whole.
+bool write_frame_dump(const wchar_t* path, const Bitmap32& frame);
+
 }  // namespace gdi

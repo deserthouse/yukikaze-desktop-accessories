@@ -296,6 +296,14 @@ int BuildMemoFrame(int year, int month, int day, Blit* out) {
     return n;
 }
 
+const MemoLayout& MemoLayoutOf() {
+    static const MemoLayout kMemo = {
+        226, 304, { 28, 71, 180, 200 },
+        { MakeButton(kMemoSave, 140, 281, 35, 16, 0, 0, 0, 17), MakeButton(kMemoExit, 175, 281, 35, 16, 36, 0, 36, 17) }
+    };
+    return kMemo;
+}
+
 int ButtonAt(const Layout& l, int x, int y) {
     for (int i = 0; i < 5; i++) {
         const Rect& r = l.button[i].rect;

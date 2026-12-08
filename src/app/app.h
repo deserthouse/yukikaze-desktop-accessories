@@ -50,6 +50,7 @@ int S(int v);                                      // scale one logical length
 inline SIZE S(SIZE v) { SIZE r = { MulDiv(v.cx, scale().num, scale().den), MulDiv(v.cy, scale().num, scale().den) }; return r; }
 inline POINT S(POINT v) { POINT r = { MulDiv(v.x, scale().num, scale().den), MulDiv(v.y, scale().num, scale().den) }; return r; }
 inline RECT S(RECT v) { RECT r = { S(v.left), S(v.top), S(v.right), S(v.bottom) }; return r; }
+POINT ToLogical(POINT physical);                     // client pixels -> logical pixels (hit testing); S() undone
 
 SYSTEMTIME now();                                  // honours a fixed test time
 void AddSeconds(SYSTEMTIME* t, int seconds);       // calendar-safe second arithmetic
