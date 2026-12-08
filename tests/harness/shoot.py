@@ -495,18 +495,19 @@ _bmp_cache = {}
 
 
 def tools_path():
-    """tools/ importable (emu, bmp_colors): they read the originals and the exported assets."""
+    """tools/ importable (emu, bmp_colors, golden_vectors): they read the originals and the exported assets."""
     if str(ROOT / "tools") not in sys.path:
         sys.path.insert(0, str(ROOT / "tools"))
 
 
-def exported_bmp(variant, res_id):
-    """(r, g, b) rows of an exported original bitmap, exactly as the build embeds it."""
-    if (variant, res_id) not in _bmp_cache:
+def exported_bmp(module, res_id):
+    """(r, g, b) rows of an exported original bitmap of a module ("digital0", "calendar1"), exactly as
+    the build embeds it."""
+    if (module, res_id) not in _bmp_cache:
         tools_path()
         from bmp_colors import read_bmp
-        _bmp_cache[(variant, res_id)] = read_bmp(ROOT / "src" / "res" / "assets" / ("digital%d" % variant) / ("bmp%d.bmp" % res_id))[4]
-    return _bmp_cache[(variant, res_id)]
+        _bmp_cache[(module, res_id)] = read_bmp(ROOT / "src" / "res" / "assets" / module / ("bmp%d.bmp" % res_id))[4]
+    return _bmp_cache[(module, res_id)]
 
 
 def original_frame(variant, start, ticks):
@@ -518,18 +519,19 @@ def original_frame(variant, start, ticks):
     oracle = DigitalOracle(variant, start)
     for now in ticks:
         plan = oracle.frame(now)
-    plate = exported_bmp(variant, 101)
+    module = "digital%d" % variant
+    plate = exported_bmp(module, 101)
     key = plate[0][0]
     frame = [[None if c == key else c for c in row] for row in plate]         # None = outside the window region
     b = plan[1]                                                                # the colon, SRCCOPY
-    colon = exported_bmp(variant, b.bmp)
+    colon = exported_bmp(module, b.bmp)
     for j in range(b.h):
         for i in range(b.w):
             if frame[b.y + j][b.x + i] is not None:
                 frame[b.y + j][b.x + i] = colon[b.sy + j][b.sx + i]
     for d in range(6):                                                         # (destination AND mask) OR glyph
         mask, glyph = plan[2 + 2 * d], plan[3 + 2 * d]
-        m, g = exported_bmp(variant, mask.bmp), exported_bmp(variant, glyph.bmp)
+        m, g = exported_bmp(module, mask.bmp), exported_bmp(module, glyph.bmp)
         for j in range(mask.h):
             for i in range(mask.w):
                 p = frame[mask.y + j][mask.x + i]
@@ -646,6 +648,276 @@ def case_digital_dialogs(_):
                   run_case("digital/menu_" + lang, ["--accessory", "digital1"] + BASE + ["--scale", "1", "--lang", lang], menu=True)
                   if "menu" in c]
     sheet(items, OUT / "digital_dialogs.png", columns=2, cell=(420, 480), title="DIGITAL settings dialog and menu: ja / zh / en")
+
+
+# ------------------------------------------------------------------ calendars
+WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON = 0x0201, 0x0202, 0x0001
+BUTTON_IDS = (1000, 1001, 1002, 1003, 1004)        # close, previous / next year, previous / next month
+
+
+def calendar_date(date):
+    return "%04d-%02d-%02dT10:10:30" % date
+
+
+def calendar_session(variant, today, steps=(), scale="1", extra=(), settle=0.3):
+    """Runs the calendar on its private desktop with "today" pinned to `today` (year, month, day),
+    posts mouse `steps` to its window and returns the last frame the app composed.
+
+    steps: [("click", x, y) | ("down", x, y) | ("up", x, y)] with logical client coordinates (scale 1)."""
+    folder = OUT / "calendar" / ("session_%d" % (time.time_ns() & 0x7FFFFFFF))
+    folder.mkdir(parents=True, exist_ok=True)
+    dump = folder / "frame.ykd"
+    app = App(["--accessory", "calendar%d" % variant, "--time", calendar_date(today), "--pos", "100,100", "--scale", str(scale),
+               "--settings-dir", "settings"] + list(extra) + ["--dump", str(dump)], cwd=folder)
+    try:
+        hwnd = app.wait_windows(1)[0]
+        time.sleep(settle)
+        for step in steps:
+            for kind in (("down", "up") if step[0] == "click" else (step[0],)):
+                user32.PostMessageW(hwnd, WM_LBUTTONDOWN if kind == "down" else WM_LBUTTONUP,
+                                    MK_LBUTTON if kind == "down" else 0, ((step[2] & 0xFFFF) << 16) | (step[1] & 0xFFFF))
+                time.sleep(0.12)
+        time.sleep(settle)
+        return wait_dump(dump)
+    finally:
+        app.close()
+
+
+_calendar_oracle = {}
+
+
+def calendar_oracle(variant):
+    """The original CALENDAR<variant>, its window procedure interpreted by tools/emu.py."""
+    tools_path()
+    from emu import CalendarOracle
+    if variant not in _calendar_oracle:
+        _calendar_oracle[variant] = CalendarOracle(variant)
+    return _calendar_oracle[variant]
+
+
+def calendar_buttons(variant):
+    """{id: (x, y, w, h)} of the original's five button windows: the original's own numbers, read from
+    its WM_CREATE through the emulator."""
+    return {w["id"]: (w["x"], w["y"], w["w"], w["h"]) for w in calendar_oracle(variant).windows if w["class"] == "BUTTON"}
+
+
+def centre(rect):
+    return rect[0] + rect[2] // 2, rect[1] + rect[3] // 2
+
+
+def month_walk(buttons, a, b):
+    """Clicks on the year and month buttons that take the calendar from month `a` to month `b`."""
+    steps = []
+    y, m = a
+    while y < b[0]:
+        steps.append(("click",) + centre(buttons[1002]))      # next year
+        y += 1
+    while y > b[0]:
+        steps.append(("click",) + centre(buttons[1001]))      # previous year
+        y -= 1
+    while m < b[1]:
+        steps.append(("click",) + centre(buttons[1004]))      # next month
+        m += 1
+    while m > b[1]:
+        steps.append(("click",) + centre(buttons[1003]))      # previous month
+        m -= 1
+    return steps
+
+
+def calendar_reference(variant, plan, pressed=()):
+    """The ORIGINAL's month window for one recorded paint plan: the blits applied to the exported
+    bitmaps with the same raster operations - everything outside the plate's key stays transparent,
+    as the original's window region had it - and the five buttons (the given ids pressed) on top.
+    -> (w, h, rows of (b, g, r, a))."""
+    module = "calendar%d" % variant
+    oracle = calendar_oracle(variant)
+    plate = exported_bmp(module, 101)
+    key = plate[0][0]
+    height, width = len(plate), len(plate[0])
+    frame = [[None if c == key else c for c in row] for row in plate]
+
+    def blit(x, y, w, h, bmp, sx, sy, rop):
+        src = exported_bmp(module, bmp)
+        for j in range(h):
+            for i in range(w):
+                ty, tx, ssy, ssx = y + j, x + i, sy + j, sx + i
+                if not (0 <= ty < height and 0 <= tx < width and 0 <= ssy < len(src) and 0 <= ssx < len(src[0])):
+                    continue                                   # GDI leaves the out-of-bitmap part alone
+                p = frame[ty][tx]
+                if p is None:
+                    continue
+                s = src[ssy][ssx]
+                if rop == 0xCC0020:
+                    frame[ty][tx] = s
+                elif rop == 0x8800C6:
+                    frame[ty][tx] = tuple(p[k] & s[k] for k in range(3))
+                else:
+                    frame[ty][tx] = tuple(p[k] | s[k] for k in range(3))
+
+    for b in plan:
+        blit(*b)
+    buttons = calendar_buttons(variant)
+    for ctl_id, (x, y, _w, _h) in sorted(buttons.items()):
+        for b in oracle.draw_item(ctl_id, ctl_id in pressed):
+            blit(x + b.x, y + b.y, b.w, b.h, b.bmp, b.sx, b.sy, b.rop)
+    rows = [[(c[2], c[1], c[0], 255) if c else (0, 0, 0, 0) for c in row] for row in frame]
+    return width, height, rows
+
+
+def calendar_plans():
+    """Every paint plan (P) and selection plan (S) recorded in tests/golden/calendar_grids.txt:
+    [(variant, month, today, selected or None, plan)].  In the two frames whose "today" is 6 May
+    2008 or 2009 the original drew the day as a weekday, missing the holiday its own law had made
+    of it; there the plan is corrected to what the calendar shows (the number in red), and counted."""
+    out, corrected = [], 0
+    for line in (ROOT / "tests" / "golden" / "calendar_grids.txt").read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if parts and parts[0] in ("P", "S") and len(parts) > 2 and parts[1].isdigit():     # not the legend lines
+            head = [int(p) for p in parts[1:7]]                   # v y m ty tm td
+            selected = None
+            rest = parts[7:]
+            if parts[0] == "S":
+                selected = tuple(int(p) for p in parts[7:10])     # sy sm sd
+                rest = parts[10:]
+            plan = []
+            for item in rest:
+                f = item.split(",")
+                plan.append(tuple(int(v) for v in f[:7]) + (int(f[7], 16),))
+            today = tuple(head[3:6])
+            if (head[1], head[2]) == today[:2] and today[2] == 6 and today[0] in (2008, 2009):
+                pitch_x, pitch_y = DIGIT_PITCH[head[0]]
+                fixed = []
+                for b in plan:
+                    if b[4] == 102 and b[5] == pitch_x * 5 and b[7] == 0xCC0020:
+                        b = b[:6] + (2 * pitch_y,) + b[7:]         # the number of day 6, in the Sunday row
+                    fixed.append(b)
+                plan = fixed
+                corrected += 1
+            out.append((head[0], (head[1], head[2]), today, selected, plan))
+    return out, corrected
+
+
+DIGIT_PITCH = {1: (20, 16), 2: (15, 12)}        # day number cell pitch in BMP102, logical pixels
+
+
+def calendar_app_frame(variant, month, today, selected=None, hold=None):
+    """The app's composed frame with `month` shown, "today" pinned to `today`, the day `selected`
+    (year, month, day) clicked - in the month it belongs to, then walked away from if need be - and
+    the button `hold` (id) still pressed at the end."""
+    tools_path()
+    from golden_vectors import day_point
+    buttons = calendar_buttons(variant)
+    start = (max(today[0], 2000), today[1])                 # the month the calendar opens on
+    steps = month_walk(buttons, start, selected[:2] if selected else month)
+    if selected is not None:
+        steps.append(("click",) + day_point(variant, *selected))
+        steps += month_walk(buttons, selected[:2], month)
+    if hold is not None:
+        steps.append(("down",) + centre(buttons[hold]))
+    return calendar_session(variant, today, steps)
+
+
+def compare_frame(got, w, h, rows, what):
+    """The app's frame against a reference of (b, g, r, a) rows; -> number of differing pixels."""
+    raw = got.bgra()
+    bad = [(x, y) for y in range(h) for x in range(w)
+           if raw[(y * w + x) * 4:(y * w + x) * 4 + 4] != bytes(rows[y][x])]
+    if bad:
+        x, y = bad[0]
+        print("MISMATCH %s: %d of %d pixels differ; first at (%d,%d): app %s original %s" % (
+            what, len(bad), w * h, x, y, tuple(raw[(y * w + x) * 4:(y * w + x) * 4 + 4]), rows[y][x]))
+    return len(bad)
+
+
+@register("calendar_exact")
+def case_calendar_exact(_):
+    """Pixel-for-pixel: the app's composed frame against the original's recorded paint plans (every
+    month, today and selection state the golden vectors hold) and against the five buttons pressed.
+    The app is driven through its real buttons and day cells by posted mouse messages.
+    Needs the originals + unicorn.  Returns the number of differing pixels (0 = pass)."""
+    try:
+        import unicorn  # noqa: F401
+    except ImportError:
+        print("SKIP calendar_exact: unicorn not available")
+        return 0
+    if not (ROOT / "extracted" / "YUKIKAZE" / "CALENDAR" / "CALENDAR1.EXE").exists():
+        print("SKIP calendar_exact: originals not available")
+        return 0
+    plans, corrected = calendar_plans()
+    bad_total = frames = 0
+    for variant, month, today, selected, plan in plans:
+        got = calendar_app_frame(variant, month, today, selected)
+        w, h, rows = calendar_reference(variant, plan)
+        bad_total += compare_frame(got, w, h, rows, "calendar%d %04d-%02d today %s selected %s" % (
+            variant, month[0], month[1], "-".join(map(str, today)), "-".join(map(str, selected or ()))))
+        frames += 1
+    for variant in (1, 2):
+        plain = [plan for v, m, t, s, plan in plans if v == variant and m == (2003, 2) and t == (2003, 2, 23)][0]
+        for ctl_id in BUTTON_IDS:
+            got = calendar_app_frame(variant, (2003, 2), (2003, 2, 23), hold=ctl_id)
+            w, h, rows = calendar_reference(variant, plain, pressed=(ctl_id,))
+            bad_total += compare_frame(got, w, h, rows, "calendar%d button %d pressed" % (variant, ctl_id))
+            frames += 1
+    print("calendar_exact: %d frames compared pixel by pixel (%d with the original's missed 6 May corrected), "
+          "%d differing pixels" % (frames, corrected, bad_total))
+    return bad_total
+
+
+# (caption, "today", day to click or None) - months that show what the model does differently from
+# the original or at its edges; the app opens on today's month
+CALENDAR_MONTHS = (
+    ("today in it", (2026, 12, 9), None),
+    ("leap day selected", (2024, 2, 29), 29),
+    ("first month", (2000, 1, 1), 3),
+    ("6 May 2008 now marked", (2008, 5, 6), 5),
+    ("2019: no birthday in February", (2019, 2, 23), 23),
+    ("2019: enthronement day", (2019, 5, 1), 4),
+    ("2020: the moved holidays", (2020, 7, 23), 24),
+    ("2021: the moved holidays", (2021, 7, 22), 23),
+    ("new birthday since 2020", (2026, 2, 23), 23),
+    ("citizens' holiday 2026", (2026, 5, 4), 6),
+    ("mountain day", (2025, 8, 11), 11),
+    ("last month", (2099, 12, 31), 31),
+)
+
+
+@register("calendar_months")
+def case_calendar_months(_):
+    for variant in (1, 2):
+        items = []
+        for caption, today, click in CALENDAR_MONTHS:
+            steps = []
+            if click is not None:
+                tools_path()
+                from golden_vectors import day_point
+                x, y = day_point(variant, *today[:2], click)
+                steps.append(("click", x, y))
+            items.append(("CALENDAR%d %s %04d-%02d-%02d" % ((variant, caption) + today), calendar_session(variant, today, steps)))
+        cell = (260, 290) if variant == 1 else (210, 230)
+        sheet(items, OUT / ("calendar_months_v%d.png" % variant), columns=6, cell=cell,
+              title="CALENDAR%d: pinned dates (today framed), clicked day highlighted" % variant)
+
+
+@register("calendar_scales")
+def case_calendar_scales(_):
+    for variant in (1, 2):
+        items = []
+        for scale in ("1", "1.25", "1.5"):
+            surf = calendar_session(variant, (2026, 12, 9), scale=scale)
+            items.append(("CALENDAR%d scale %s" % (variant, scale), surf))
+        w, h = items[0][1].w, items[0][1].h
+        sheet(items, OUT / ("calendar_scales_v%d.png" % variant), columns=1, cell=(int(w * 1.5) + 24, int(h * 1.5) + 44),
+              title="CALENDAR%d on 2026-12-09: scale 1.0 / 1.25 / 1.5" % variant)
+
+
+@register("calendar_dialogs")
+def case_calendar_dialogs(_):
+    items = []
+    for lang in ("ja", "zh", "en"):
+        items += [("[menu %s] " % lang + c, s) for c, s in
+                  run_case("calendar/menu_" + lang, ["--accessory", "calendar1"] + BASE + ["--scale", "1", "--lang", lang], menu=True)
+                  if "menu" in c]
+    sheet(items, OUT / "calendar_dialogs.png", columns=1, cell=(600, 160), title="CALENDAR menu: ja / zh / en")
 
 
 def main():

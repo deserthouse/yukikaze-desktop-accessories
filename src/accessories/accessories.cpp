@@ -1,5 +1,6 @@
 #include "accessories.h"
 #include "analog.h"
+#include "calendar.h"
 #include "digital.h"
 
 namespace accessories {
@@ -20,6 +21,8 @@ app::SpriteWindow* digital0() { return new DigitalClock(0); }
 app::SpriteWindow* digital1() { return new DigitalClock(1); }
 app::SpriteWindow* digital2() { return new DigitalClock(2); }
 app::SpriteWindow* digital3() { return new DigitalClock(3); }
+app::SpriteWindow* calendar1() { return new Calendar(1); }
+app::SpriteWindow* calendar2() { return new Calendar(2); }
 
 const Entry kEntries[] = {
     { L"analog0", analog0, i18n::S_title_analog },
@@ -30,6 +33,8 @@ const Entry kEntries[] = {
     { L"digital1", digital1, i18n::S_title_digital },
     { L"digital2", digital2, i18n::S_title_digital },
     { L"digital3", digital3, i18n::S_title_digital },
+    { L"calendar1", calendar1, i18n::S_title_calendar },
+    { L"calendar2", calendar2, i18n::S_title_calendar },
 };
 
 const Entry* find(const std::wstring& name) {
