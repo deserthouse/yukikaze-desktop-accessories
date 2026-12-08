@@ -52,6 +52,14 @@ check("stale translated block dropped", e.call(stub), 42)
 wsprintf = next(a for a, n in e.stubs.items() if n == "wsprintfA")
 check("cdecl wsprintfA stub is a bare ret", e.rd(wsprintf, 1), b"\xC3")
 
+# 6b. ... and `ret n` with the RIGHT n: BitBlt has nine parameters.  A wrong count here does not fail
+#     where it happens - it returns into garbage a few calls later, or leaves the caller's frame off
+imports = {name: addr for addr, name in e.stubs.items()}
+for name, argc in (("BitBlt", 9), ("StretchBlt", 11), ("CreatePolyPolygonRgn", 4), ("CreatePolygonRgn", 3),
+                   ("CreatePolygonRgnIndirect", 1)):
+    if name in imports:
+        check("%s stub is ret %d" % (name, 4 * argc), e.rd(imports[name], 3), b"\xC2" + struct.pack("<H", 4 * argc))
+
 # 7. the original's needle code against an independent transcription (tests/golden/analog_hands.txt has
 #    the complete domain; here a pseudo-random grid, with the emulator's own fsin and with Python's)
 from emu import analog_paint
@@ -89,6 +97,27 @@ for python_math in (False, True):
     check("needles == transcription (%s)" % ("python math" if python_math else "emulator fsin"), bad, 0)
 from emu import emulator
 check("python-math trampoline sites in ANALOG0", len(emulator("CLOCK/ANALOG0.EXE", python_math=True).x87_hooks), 6)
+
+# 8. the digital clocks over the handle-level GDI model: WM_CREATE (through the region builder and
+#    its 95,760 GetPixel calls) and every WM_PAINT must leave the stack exactly where they found it,
+#    and a fresh window flaps 12:34:56 in the way the golden vectors describe (column, row)
+from emu import DigitalOracle
+
+
+def cells(plan, cell_w, cell_h):
+    return [(plan[2 + 2 * d].sx // cell_w, plan[2 + 2 * d].sy // cell_h) for d in range(6)]
+
+
+o = DigitalOracle(0)
+check("DIGITAL0 WM_CREATE returns balanced", o.e.balanced(), True)
+check("DIGITAL0 WM_CREATE loads 14 bitmaps + 50 ms timer", [ev for ev in o.events if ev[0] == "SetTimer"], [("SetTimer", [0x100, 1, 50, 0])])
+first = o.frame((12, 34, 56))
+check("DIGITAL0 first repaint still shows 0:0:0", cells(first, 36, 39), [(0, 0)] * 6)
+for _ in range(4):
+    o.frame((12, 34, 56))
+check("DIGITAL0 fifth repaint shows 12:34:56", cells(o.frame((12, 34, 56)), 36, 39), [(1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0)])
+check("DIGITAL0 frames leave the stack balanced", o.e.balanced(), True)
+check("DIGITAL0 plan has 15 blits, none out of bounds", (len(first), len(o.gdi.out_of_bounds), len(o.gdi.odd)), (15, 0, 0))
 
 print("emu self-test: %d failure(s)" % fails)
 sys.exit(1 if fails else 0)

@@ -16,11 +16,13 @@ def read_bmp(path):
     d = Path(path).read_bytes()
     off = struct.unpack_from("<I", d, 10)[0]
     w, h, planes, bpp = struct.unpack_from("<iiHH", d, 18)
+    hdr_size = struct.unpack_from("<I", d, 14)[0]           # the colour table follows the info header
     comp = struct.unpack_from("<I", d, 30)[0]
     ncol = struct.unpack_from("<I", d, 46)[0]
     topdown = h < 0
     h = abs(h)
-    pal = [struct.unpack_from("<BBBB", d, 14 + i * 4)[:3] for i in range(ncol or (1 << bpp))] if bpp <= 8 else []   # BGR
+    # BGR; the table sits behind the full header (40, 108 or 124 bytes), not behind a fixed 40
+    pal = [struct.unpack_from("<BBBB", d, 14 + hdr_size + i * 4)[:3] for i in range(ncol or (1 << bpp))] if bpp <= 8 else []
     stride = ((w * bpp + 31) // 32) * 4
     px = []
     for y in range(h):

@@ -10,6 +10,7 @@ that logs its arguments and returns whatever the current scenario wants.
 
 From other tools:   from emu import PeEmu ; e = PeEmu("CLOCK/ANALOG0.EXE") ; e.call(va, [...])
 """
+import collections
 import math
 import struct
 import sys
@@ -34,18 +35,19 @@ FPUCW_MSVC = 0x27F                            # control word the MSVC CRT instal
 STACK_TOP = STACK_BASE + STACK_SIZE - 0x1000
 
 # DWORD argument count of every stdcall import we may meet (anything else is treated as cdecl).
-# wsprintfA is special: cdecl, caller cleans a variable number of arguments.
+# wsprintfA / wvsprintfA are cdecl despite living in user32: the caller cleans a variable number of
+# arguments.  (BitBlt has NINE parameters - a wrong count here returns to garbage a few calls later.)
 STDCALL = {
-    "BitBlt": 11, "StretchBlt": 13, "TransparentBlt": 11, "AlphaBlend": 11, "PatBlt": 6, "MaskBlt": 12,
+    "BitBlt": 9, "StretchBlt": 11, "TransparentBlt": 11, "AlphaBlend": 11, "PatBlt": 6, "MaskBlt": 12,
     "Polygon": 3, "PolyPolygon": 4, "Polyline": 3, "Rectangle": 5, "FillRect": 3, "InvertRect": 2,
     "SelectObject": 2, "DeleteObject": 1, "CreatePen": 3, "CreateSolidBrush": 1, "CreateCompatibleDC": 1,
     "CreateCompatibleBitmap": 3, "DeleteDC": 1, "SetPolyFillMode": 2, "GetStockObject": 1, "GetPixel": 3,
     "SetPixel": 4, "SetPixelV": 4, "GetDeviceCaps": 2, "GetTextMetricsA": 2, "GetTextExtentPoint32A": 4,
     "TextOutA": 5, "ExtTextOutA": 8, "DrawTextA": 5, "SetBkMode": 2, "SetBkColor": 2, "SetTextColor": 2,
-    "SetWindowTextA": 2, "GetWindowTextLengthA": 1, "wvsprintfA": 3,
+    "SetWindowTextA": 2, "GetWindowTextLengthA": 1, "wvsprintfA": 0,
     "BeginPaint": 2, "EndPaint": 2, "GetDC": 1, "ReleaseDC": 2, "InvalidateRect": 3, "GetClientRect": 2,
     "GetWindowRect": 2, "GetCursorPos": 1, "ScreenToClient": 2, "ClientToScreen": 2, "SetWindowRgn": 3,
-    "CreateRectRgn": 4, "CreateRectRgnIndirect": 1, "CreatePolygonRgn": 4, "CreatePolyPolygonRgn": 4,
+    "CreateRectRgn": 4, "CreateRectRgnIndirect": 1, "CreatePolygonRgn": 3, "CreatePolyPolygonRgn": 4,
     "CreateRoundRectRgn": 6, "CreateEllipticRgn": 4, "CombineRgn": 4, "PtInRegion": 3, "GetRgnBox": 2,
     "GetWindowLongA": 2, "SetWindowLongA": 3, "SetTimer": 4, "KillTimer": 2,
     "PostMessageA": 4, "SendMessageA": 4, "DefWindowProcA": 4, "DestroyWindow": 1, "PostQuitMessage": 1,
@@ -67,13 +69,14 @@ STDCALL = {
     "SetWindowOrgEx": 4, "SetWindowExtEx": 4, "SetViewportOrgEx": 4, "SetViewportExtEx": 4, "SetMapMode": 2,
     "CreatePatternBrush": 1, "CreateDIBitmap": 6, "CreateDIBSection": 6, "SetDIBits": 7, "GetDIBits": 7,
     "StretchDIBits": 13, "SetDIBitsToDevice": 12, "CreatePalette": 1, "SelectPalette": 3, "RealizePalette": 1,
-    "CreateEllipticRgnIndirect": 1, "CreatePolygonRgnIndirect": 2, "ValidateRect": 2,
+    "CreateEllipticRgnIndirect": 1, "CreatePolygonRgnIndirect": 1, "ValidateRect": 2,
     "GetUpdateRect": 3, "GetUpdateRgn": 3, "RedrawWindow": 4, "SetGraphicsMode": 2,
     "SetWorldTransform": 2, "GetWindowDC": 1, "PrintWindow": 3, "ExitProcess": 1, "GetLastError": 0,
     "SetErrorMode": 1, "GetVersion": 0, "ShellExecuteA": 6, "WinExec": 2, "GetTempPathA": 2,
     "SetWindowTextW": 2, "CharUpperA": 1, "GetDriveTypeA": 1, "GetVolumeInformationA": 8,
     "SetCurrentDirectoryA": 1, "CreateDirectoryA": 2, "GetFileAttributesA": 1, "FindFirstFileA": 2,
     "FindClose": 1, "DeleteFileA": 1, "GetShortPathNameA": 3, "GetLongPathNameA": 3, "fmod": 0, "_ftol": 0,
+    "HeapAlloc": 3, "HeapFree": 3, "HeapCreate": 5, "HeapDestroy": 1, "GetProcessHeap": 0,
 }
 STDIO = {"fopen": 2, "fclose": 1, "fread": 4, "fwrite": 4, "fseek": 3, "ftell": 1, "fgets": 3, "fputs": 2,
          "fprintf": -1, "printf": -1, "sprintf": -1, "_snprintf": -1}
@@ -222,6 +225,12 @@ class PeEmu:
             raise EmuError("%s at eip=0x%08x (last api %s)" % (ex, self.uc.reg_read(UC_X86_REG_EIP), self.log[-1] if self.log else None))
         return self.uc.reg_read(UC_X86_REG_EAX)
 
+    def balanced(self):
+        """True right after call() when the code returned with the stack exactly where a correct
+        stdcall callee (or a cdecl caller's cleanup) leaves it: STACK_TOP.  An import stub with the
+        wrong argument count makes this false - or, more often, derails the return first."""
+        return self.uc.reg_read(UC_X86_REG_ESP) == STACK_TOP
+
     # ------------------------------------------------------------------ helpers
     def rd(self, va, n):
         return bytes(self.uc.mem_read(va, n))
@@ -264,7 +273,149 @@ class PeEmu:
 
 
 # wndproc addresses (WNDCLASSEX.lpfnWndProc pushed right before RegisterClassExA in each WinMain)
-WNDPROC = {"ANALOG0": 0x4011C0, "ANALOG1": 0x4011C0, "ANALOG2": 0x4011C0, "ANALOG3": 0x4011C0}
+WNDPROC = {"ANALOG0": 0x4011C0, "ANALOG1": 0x4011C0, "ANALOG2": 0x4011C0, "ANALOG3": 0x4011C0,
+           "DIGITAL0": 0x401D40, "DIGITAL1": 0x401D30, "DIGITAL2": 0x401D30, "DIGITAL3": 0x401D30}
+
+WM_CREATE, WM_DESTROY, WM_PAINT, WM_TIMER, WM_COMMAND = 0x0001, 0x0002, 0x000F, 0x0113, 0x0111
+
+Blit = collections.namedtuple("Blit", "x y w h bmp sx sy rop")   # bmp = resource id (or None)
+
+
+def bitmap_size(pe, res_id):
+    """(w, h) of RT_BITMAP resource `res_id` of a parsed PE, read from its BITMAPINFOHEADER."""
+    for kind in pe.DIRECTORY_ENTRY_RESOURCE.entries:          # RT_BITMAP = 2
+        if kind.id != 2:
+            continue
+        for entry in kind.directory.entries:
+            if entry.id == res_id:
+                info = pe.get_data(entry.directory.entries[0].data.struct.OffsetToData, 16)
+                w, h = struct.unpack_from("<ii", info, 4)
+                return w, abs(h)
+    return None
+
+
+class GdiModel:
+    """Handle-level stand-in for GDI so that a recorded blit names the bitmap it really reads.
+
+    LoadBitmapA handles are 0x10000 + resource id; every CreateCompatibleDC gets its own handle and
+    remembers its selected object; BitBlt is reported as a Blit resolved against the selection of its
+    source DC.  Blits whose source rectangle leaves the bitmap are flagged in `out_of_bounds` - what
+    GDI reads there is undefined, so such a blit is an original defect rather than a spec."""
+
+    def __init__(self, e, size_of=None):
+        self.e = e
+        self.size_of = size_of or (lambda res_id: None)      # resource id -> (w, h)
+        self.selected = {}                                    # dc -> selected handle
+        self.blits = []                                       # Blits of the current message
+        self.out_of_bounds = []                               # Blits reading outside their bitmap
+        self.odd = []                                         # calls the model cannot make sense of
+
+    def api(self, name, a):
+        if name in ("LoadBitmapA", "LoadImageA"):
+            res_id = a[1] if name == "LoadBitmapA" else a[3]
+            return 0x10000 + (res_id & 0xFFFF) if res_id <= 0xFFFF else 0
+        if name == "CreateCompatibleDC":
+            hdc = self.e.new_handle()
+            self.selected[hdc] = 0
+            return hdc
+        if name in ("GetDC", "GetWindowDC", "BeginPaint"):
+            return self.e.new_handle()                        # a real DC: nothing is ever selected into it
+        if name == "CreateCompatibleBitmap":
+            return self.e.new_handle()
+        if name == "SelectObject":
+            hdc, obj = a[0], a[1]
+            if hdc in self.selected:
+                prev, self.selected[hdc] = self.selected[hdc], obj
+                return prev
+            self.odd.append(("SelectObject", a))
+            return 0xFFFFFFFF                                # HGDI_ERROR: the selection is left alone
+        if name == "BitBlt":
+            blit = Blit(a[1], a[2], a[3], a[4], self.bitmap_of(a[5]), a[6], a[7], a[8])
+            self.record(blit)
+            return 1
+        if name == "StretchBlt":
+            blit = Blit(a[1], a[2], a[3], a[4], self.bitmap_of(a[5]), a[6], a[7], a[10])
+            self.record(blit)
+            return 1
+        if name == "MaskBlt":
+            blit = Blit(a[1], a[2], a[3], a[4], self.bitmap_of(a[5]), a[6], a[7], a[11])
+            self.record(blit)
+            return 1
+        return 1
+
+    def bitmap_of(self, hdc):
+        """Resource id of the bitmap selected into DC `hdc` (None if unknown)."""
+        handle = self.selected.get(hdc)
+        return handle - 0x10000 if handle is not None and handle >= 0x10000 else None
+
+    def record(self, blit):
+        self.blits.append(blit)
+        size = self.size_of(blit.bmp) if blit.bmp is not None else None
+        if size and (blit.sx < 0 or blit.sy < 0 or blit.sx + blit.w > size[0] or blit.sy + blit.h > size[1]):
+            self.out_of_bounds.append(blit)
+
+
+class DigitalOracle:
+    """The original DIGITAL<n> window procedure, interpreted, over the handle-level GDI model.
+
+    `time` is what GetLocalTime hands out.  paint() runs one WM_PAINT and returns its BitBlt plan; the
+    displayed-time latches and the flip counters inside the original carry over between calls exactly
+    as between real WM_PAINTs, so a sequence of paints is a sequence of real frames.
+
+    Every instance maps the binary afresh.  WM_CREATE resets the latched time but NOT the flip
+    counters: on a shared, cached emulator a second instance would start with the counters the
+    previous one stopped at, and record flip frames that never existed."""
+
+    def __init__(self, variant, start=(0, 0, 0)):
+        self.variant = variant
+        self.e = PeEmu("CLOCK/DIGITAL%d.EXE" % variant)
+        self.hwnd, self.inst = 0x100, 0x400000
+        self.time = start
+        self.gdi = GdiModel(self.e, lambda res_id: bitmap_size(self.e.pe, res_id))
+        self.events = []                   # timer / sound / invalidate calls of the current message
+        self.e.on_api = self.api
+        self.message(WM_CREATE, self.inst)
+
+    def api(self, name, a):
+        if name == "GetLocalTime":
+            h, m, s = self.time
+            self.e.wr(a[0], struct.pack("<8H", 2026, 12, 9, 3, h, m, s, 0))
+            return 0
+        if name == "GetWindowLongA":
+            return self.inst
+        if name == "BeginPaint":
+            self.e.wr(a[1], struct.pack("<I", 0x777))         # ps.hdc
+            return 0x777
+        if name == "HeapAlloc":                               # the CRT behind fopen()
+            return self.e.malloc(a[2])
+        if name == "SetTimer":
+            self.events.append(("SetTimer", list(a)))
+        elif name == "InvalidateRect":
+            self.events.append(("InvalidateRect", a[1] == 0 or self.e.points(a[1], 1)[0], a[2]))
+        elif name == "PlaySoundA":
+            self.events.append(("PlaySoundA", self.e.cstr(a[0], 64).decode("ascii", "replace") if a[0] else None, a[1], a[2]))
+        return self.gdi.api(name, a)
+
+    def message(self, msg, wparam=0, lparam=0):
+        self.gdi.blits, self.events = [], []
+        self.e.call(WNDPROC["DIGITAL%d" % self.variant], [self.hwnd, msg, wparam, lparam])
+        return list(self.gdi.blits)
+
+    def paint(self, now):
+        """One WM_PAINT with the clock reading `now` = (h, m, s); -> [Blit]."""
+        self.time = now
+        return self.message(WM_PAINT)
+
+    def timer(self, now):
+        """One WM_TIMER tick at `now` (it reads the clock, checks the alarm and invalidates); -> its events."""
+        self.time = now
+        self.message(WM_TIMER)
+        return list(self.events)
+
+    def frame(self, now):
+        """What the screen shows after a timer tick at `now`: tick + the WM_PAINT it invalidates."""
+        self.timer(now)
+        return self.message(WM_PAINT)
 
 _cache = {}
 
