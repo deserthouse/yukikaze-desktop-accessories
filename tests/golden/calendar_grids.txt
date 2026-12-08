@@ -11,6 +11,10 @@
 # S v y m ty tm td sy sm sd blits   the same with day sy-sm-sd selected (the original draws it from the
 #                          digit sheet's rows 3..5: black / light blue / light red on white)
 # M v y m d blits          the memo window's WM_PAINT plan for the selected date (both variants share it)
+# R y m name bytes         the memo file the original opens when it builds the grid of (y, m), and how
+#                          many bytes it then reads into its memo buffer
+# W y m d offset limit base bytes   SAVE with day d selected: the edit text goes to <offset> bytes into
+#                          that buffer (at most <limit>), then <bytes> are written from the buffer's base
 # C v y x0 x1 sy sm sd     a click at client row y, x in [x0, x1], leaves (sy, sm, sd) selected;
 #                          day 0 = an empty cell; values outside 1..31 are the original reading past
 #                          its 42-cell array (the strip right of the grid and its last row)
@@ -1378,6 +1382,18 @@ M 1 2001 12 29 0,0,226,304,104,0,0,cc0020 78,42,10,16,108,0,0,cc0020 89,42,10,16
 M 1 2000 1 1 0,0,226,304,104,0,0,cc0020 78,42,10,16,108,0,0,cc0020 89,42,10,16,108,0,0,cc0020 125,42,10,16,108,11,0,cc0020 160,42,10,16,108,11,0,cc0020
 M 1 2010 9 3 0,0,226,304,104,0,0,cc0020 78,42,10,16,108,11,0,cc0020 89,42,10,16,108,0,0,cc0020 125,42,10,16,108,99,0,cc0020 160,42,10,16,108,33,0,cc0020
 M 1 2005 10 20 0,0,226,304,104,0,0,cc0020 78,42,10,16,108,0,0,cc0020 89,42,10,16,108,55,0,cc0020 114,42,10,16,108,11,0,cc0020 125,42,10,16,108,0,0,cc0020 149,42,10,16,108,22,0,cc0020 160,42,10,16,108,0,0,cc0020
+R 2003 2 200302.dat 13950
+W 2003 2 1 0 440 1 13950
+W 2003 2 15 6300 440 1 13950
+W 2003 2 31 13500 440 1 13950
+R 2000 1 200001.dat 13950
+W 2000 1 1 0 440 1 13950
+W 2000 1 15 6300 440 1 13950
+W 2000 1 31 13500 440 1 13950
+R 2010 12 201012.dat 13950
+W 2010 12 1 0 440 1 13950
+W 2010 12 15 6300 440 1 13950
+W 2010 12 31 13500 440 1 13950
 C 1 58 20 163 2003 2 0
 C 1 58 164 187 2003 2 1
 C 1 58 188 195 2003 2 2

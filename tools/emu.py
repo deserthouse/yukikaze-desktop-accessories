@@ -202,6 +202,7 @@ class PeEmu:
         raw = bytes(uc.mem_read(esp + 4, 4 * max(n, 1)))
         args = list(struct.unpack("<%dI" % max(n, 1), raw))
         self.log.append((name, args))
+        self.stub_esp = esp                            # for variable-argument calls: the rest is on the stack
         ret = 0
         if self.on_api is not None:
             r = self.on_api(name, args)
@@ -279,14 +280,29 @@ class PeEmu:
 
     def stub_function(self, va, ret):
         """Make the ORIGINAL's own (non-imported) function at VA return `ret` at once, as a cdecl callee
-        (the caller cleans up).  Used to keep the CRT out of a scenario: the calendar's fopen() answers
-        NULL here, as it would when no memo file exists."""
+        (the caller cleans up).  `ret` may be a callable, asked for the value on every call.  Used to
+        keep the CRT out of a scenario: the calendar's fopen() answers whatever handle the scenario
+        wants here (NULL = no memo file exists)."""
         def on_entry(uc, address, size, _):
             esp = uc.reg_read(UC_X86_REG_ESP)
             caller = struct.unpack("<I", bytes(uc.mem_read(esp, 4)))[0]
+            value = ret() if callable(ret) else ret
             uc.reg_write(UC_X86_REG_ESP, esp + 4)
-            uc.reg_write(UC_X86_REG_EAX, ret & 0xFFFFFFFF)
+            uc.reg_write(UC_X86_REG_EAX, value & 0xFFFFFFFF)
             uc.reg_write(UC_X86_REG_EIP, caller)
+        self.uc.hook_add(UC_HOOK_CODE, on_entry, begin=va, end=va)
+
+    def hook_function(self, va, name, arity, fn):
+        """Make the ORIGINAL's own function at VA - a cdecl callee with `arity` DWORD arguments - answer
+        what `fn([args])` returns, and log the call under `name` like an import stub.  For the statically
+        linked CRT's stdio wrappers, which must not run over a made-up FILE *."""
+        def on_entry(uc, address, size, _):
+            esp = uc.reg_read(UC_X86_REG_ESP)
+            values = struct.unpack("<%dI" % (arity + 1), bytes(uc.mem_read(esp, 4 * (arity + 1))))
+            self.log.append((name, list(values[1:])))
+            uc.reg_write(UC_X86_REG_ESP, esp + 4)
+            uc.reg_write(UC_X86_REG_EAX, fn(list(values[1:])) & 0xFFFFFFFF)
+            uc.reg_write(UC_X86_REG_EIP, values[0])
         self.uc.hook_add(UC_HOOK_CODE, on_entry, begin=va, end=va)
 
     def malloc(self, size):
@@ -461,13 +477,15 @@ class CalendarOracle:
     month does not change - which on a machine set to any later year made the window destroy itself on
     creation."""
 
-    MAIN_WNDPROC, MEMO_WNDPROC, ACTION, FOPEN, REGION_BUILDER = 0x401AA0, 0x4027A0, 0x401210, 0x40300E, 0x401740
+    MAIN_WNDPROC, MEMO_WNDPROC, ACTION, REGION_BUILDER = 0x401AA0, 0x4027A0, 0x401210, 0x401740
+    FOPEN, FREAD, FWRITE, FCLOSE = 0x40300E, 0x402F06, 0x403264, 0x402EB0     # its statically linked CRT's
     G_DAY, G_TYPE = 0x411338, 0x41149C                 # 42 bytes each
     G_SHOW_Y, G_SHOW_M = 0x4115A0, 0x4115A4
     G_TODAY_Y, G_TODAY_M, G_TODAY_D = 0x411368, 0x41136C, 0x411370
     G_SEL_Y, G_SEL_M, G_SEL_D = 0x411490, 0x411494, 0x411498
     G_MEMO, MEMO_RECORD = 0x40DCB8, 450                # 31 records of 450 bytes, one per day
-    WM_DRAWITEM, WM_LBUTTONDOWN = 0x002B, 0x0201
+    NAME_BUF = 0x4114C8                                # "<yyyy><mm>.dat" of the month built last
+    WM_DRAWITEM, WM_COMMAND, WM_LBUTTONDOWN = 0x002B, 0x0111, 0x0201
 
     def __init__(self, variant, today=(2003, 2, 23)):
         self.variant = variant
@@ -478,9 +496,16 @@ class CalendarOracle:
         self.screen = (1920, 1080)                      # GetSystemMetrics(0 / 1)
         self.windows, self.classes = [], []             # every CreateWindowExA / RegisterClassExA
         self.texts = []                                 # SetWindowTextA texts of the current message
+        self.file_handle = 0                            # what the original's fopen() answers: 0 = no file
         self.gdi = GdiModel(self.e, lambda res_id: bitmap_size(self.e.pe, res_id))
         self.e.on_api = self.api
-        self.e.stub_function(self.FOPEN, 0)             # no memo file exists in the emulator
+        # The stdio wrappers of its CRT are answered by the model: every grid it builds opens the
+        # month's memo file and reads it whole, SAVE writes it whole.
+        whole = lambda a: a[1] * a[2] if a[3] else 0
+        self.e.hook_function(self.FOPEN, "fopen", 2, lambda a: self.file_handle)
+        self.e.hook_function(self.FREAD, "fread", 4, whole)
+        self.e.hook_function(self.FWRITE, "fwrite", 4, whole)
+        self.e.hook_function(self.FCLOSE, "fclose", 1, lambda a: 0)
         # The region builder (0x401740) copies the loaded bitmap into a compatible bitmap and reads it
         # back with one GetPixel per pixel to cut a window region out of the colour key.  Its result is
         # not part of any recorded frame, and the model's DCs do not carry pixel copies, so it is
@@ -502,6 +527,15 @@ class CalendarOracle:
         if name == "BeginPaint":
             e.wr(a[1], struct.pack("<I", self.paint_dc))             # ps.hdc
             return self.paint_dc
+        if name == "wsprintfA":
+            # the one format the calendar uses: its memo file name "%d%.2d.dat" of (year, month),
+            # which follow the format on the stack
+            buf, fmt = a[0], struct.unpack("<I", bytes(e.uc.mem_read(self.e.stub_esp + 8, 4)))[0]
+            assert e.cstr(fmt) == b"%d%.2d.dat", e.cstr(fmt)
+            year, month = struct.unpack("<2I", bytes(e.uc.mem_read(self.e.stub_esp + 12, 8)))
+            text = b"%d%02d.dat" % (_s32(year), month)
+            e.wr(buf, text + b"\0")
+            return len(text)
         if name == "CreateWindowExA":
             win = {"class": e.cstr(a[1], 64).decode("ascii", "replace"), "text": e.cstr(a[2], 64) if a[2] else b"",
                    "style": a[3], "x": _s32(a[4]), "y": _s32(a[5]), "w": _s32(a[6]), "h": _s32(a[7]),
@@ -620,6 +654,26 @@ class CalendarOracle:
     def set_memo(self, day, text):
         """Bytes of the memo of `day` (1..31), where the original keeps them."""
         self.e.wr(self.G_MEMO + self.MEMO_RECORD * (day - 1), text + b"\0" * (self.MEMO_RECORD - len(text)))
+
+    # ------------------------------------------------------------------ the memo file
+    def file_calls(self):
+        """The stdio calls of the last call into the original: [(name, [args])]."""
+        return [(name, list(args)) for name, args in self.e.log if name in ("fopen", "fread", "fwrite", "fclose")]
+
+    def file_name(self):
+        """The memo file name the original made for the month it built last ("%d%.2d.dat")."""
+        return self.e.cstr(self.NAME_BUF, 64).decode("ascii", "replace")
+
+    def select(self, year, month, day):
+        for va, v in ((self.G_SEL_Y, year), (self.G_SEL_M, month), (self.G_SEL_D, day)):
+            self.e.set_u32(va, v)
+
+    def memo_save(self):
+        """WM_COMMAND of the memo window's SAVE button; -> (where the edit text went, its limit)."""
+        self.memo_message(self.WM_COMMAND, 1010)
+        calls = [(name, list(args)) for name, args in self.e.log if name == "GetWindowTextA"]
+        assert len(calls) == 1, calls
+        return calls[0][1][1], calls[0][1][2]
 
 _cache = {}
 

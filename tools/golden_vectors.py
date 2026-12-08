@@ -254,6 +254,8 @@ SELECT_FRAMES = (((2003, 2), (2003, 2, 23), (2003, 2, 5)), ((2003, 2), (2003, 2,
                  ((2000, 1), (1900, 1, 1), (2000, 1, 1)), ((2000, 1), (1900, 1, 1), (2000, 1, 2)),
                  ((2000, 1), (1900, 1, 1), (2000, 1, 3)), ((2000, 2), (1900, 1, 1), (2000, 1, 31)))
 GRID = {1: (20, 58, 24, 23), 2: (14, 47, 19, 17)}    # day grid origin and cell pitch, logical pixels
+# months whose memo file handling is recorded: the read that comes with every grid, and SAVE's write
+MEMO_FILE_MONTHS = ((2003, 2), (2000, 1), (2010, 12))
 NAVIGATIONS = (((2003, 2), [1004] * 3 + [1001] * 2 + [1003] + [1002] * 3 + [1001, 1002] + [1003] * 3),
                ((2000, 1), [1003, 1001, 1004, 1002]), ((2010, 12), [1004, 1002, 1003, 1001]),
                ((2000, 6), [1001] * 3 + [1002] * 3), ((2010, 1), [1002, 1002] * 2 + [1001] * 3),
@@ -339,6 +341,32 @@ def calendar_grids():
             lines += ["M 1 %d %d %d %s" % (sel + (blits,)) for sel, blits in memo_plans]
         else:
             assert memo_plans == memo_v1, "the memo windows of the two originals differ"
+        file_lines = []
+        for y, m in MEMO_FILE_MONTHS:
+            o.file_handle = 0x5150                        # a memo file exists, as far as the original knows
+            assert o.show(y, m)
+            away, back = (2, 1) if m < 12 else (1, 2)   # leave the month and come back: its grid is rebuilt
+            o.step(away)
+            o.step(back)
+            assert o.shown() == (y, m)
+            calls = o.file_calls()
+            assert [name for name, _ in calls] == ["fopen", "fread", "fclose"], calls
+            assert calls[0][1][0] == o.NAME_BUF and o.e.cstr(calls[0][1][1]) == b"r"
+            file_lines.append("R %d %d %s %d" % (y, m, o.file_name(), calls[1][1][1] * calls[1][1][2]))
+            for d in (1, 15, 31):
+                o.select(y, m, d)
+                where, limit = o.memo_save()
+                calls = o.file_calls()
+                assert [name for name, _ in calls] == ["fopen", "fwrite", "fclose"], calls
+                assert o.e.cstr(calls[0][1][1]) == b"w"
+                buf, size, count = calls[1][1][:3]
+                file_lines.append("W %d %d %d %d %d %d %d" % (
+                    y, m, d, where - o.G_MEMO, limit, buf == o.G_MEMO, size * count))
+        if v == 1:
+            file_v1 = file_lines
+            lines += file_lines
+        else:
+            assert file_lines == file_v1, "the memo files of the two originals differ"
         plate = o.paint()[0]
         for (y, m) in CLICK_MONTHS:
             assert o.show(y, m)
@@ -369,6 +397,10 @@ def write_calendar():
         "S v y m ty tm td sy sm sd blits   the same with day sy-sm-sd selected (the original draws it from the",
         "                         digit sheet's rows 3..5: black / light blue / light red on white)",
         "M v y m d blits          the memo window's WM_PAINT plan for the selected date (both variants share it)",
+        "R y m name bytes         the memo file the original opens when it builds the grid of (y, m), and how",
+        "                         many bytes it then reads into its memo buffer",
+        "W y m d offset limit base bytes   SAVE with day d selected: the edit text goes to <offset> bytes into",
+        "                         that buffer (at most <limit>), then <bytes> are written from the buffer's base",
         "C v y x0 x1 sy sm sd     a click at client row y, x in [x0, x1], leaves (sy, sm, sd) selected;",
         "                         day 0 = an empty cell; values outside 1..31 are the original reading past",
         "                         its 42-cell array (the strip right of the grid and its last row)",
