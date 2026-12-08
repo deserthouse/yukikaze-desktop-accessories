@@ -77,6 +77,17 @@ STDCALL = {
     "SetCurrentDirectoryA": 1, "CreateDirectoryA": 2, "GetFileAttributesA": 1, "FindFirstFileA": 2,
     "FindClose": 1, "DeleteFileA": 1, "GetShortPathNameA": 3, "GetLongPathNameA": 3, "fmod": 0, "_ftol": 0,
     "HeapAlloc": 3, "HeapFree": 3, "HeapCreate": 5, "HeapDestroy": 1, "GetProcessHeap": 0,
+    # ...and the rest of what the calendars import (their CRT start-up and window classes)
+    "wsprintfA": 0, "CreateWindowExA": 12, "RegisterClassExA": 1, "GetMessageA": 4, "TranslateMessage": 1,
+    "DispatchMessageA": 1, "GetStartupInfoA": 1, "GetCommandLineA": 0, "LCMapStringA": 6, "LCMapStringW": 6,
+    "GetStringTypeA": 5, "GetStringTypeW": 5, "MultiByteToWideChar": 6, "WideCharToMultiByte": 8,
+    "SetEndOfFile": 1, "GetOEMCP": 0, "GetACP": 0, "LoadLibraryA": 1, "CreateFileA": 7, "SetFilePointer": 5,
+    "GetCPInfo": 2, "SetStdHandle": 3, "RtlUnwind": 4, "FlushFileBuffers": 1, "GetStdHandle": 1,
+    "SetHandleCount": 1, "GetFileType": 1, "GetEnvironmentStrings": 0, "GetEnvironmentStringsW": 0,
+    "FreeEnvironmentStringsA": 1, "FreeEnvironmentStringsW": 1, "UnhandledExceptionFilter": 1, "HeapSize": 3,
+    "GetCurrentProcess": 0, "WriteFile": 5, "ReadFile": 5, "HeapReAlloc": 4, "TerminateProcess": 2,
+    "VirtualFree": 3, "VirtualAlloc": 4, "GetVersionExA": 1, "GetEnvironmentVariableA": 4, "GetModuleHandleA": 1,
+    "GetProcAddress": 2,
 }
 STDIO = {"fopen": 2, "fclose": 1, "fread": 4, "fwrite": 4, "fseek": 3, "ftell": 1, "fgets": 3, "fputs": 2,
          "fprintf": -1, "printf": -1, "sprintf": -1, "_snprintf": -1}
@@ -266,6 +277,18 @@ class PeEmu:
         self.next_handle += 4
         return self.next_handle
 
+    def stub_function(self, va, ret):
+        """Make the ORIGINAL's own (non-imported) function at VA return `ret` at once, as a cdecl callee
+        (the caller cleans up).  Used to keep the CRT out of a scenario: the calendar's fopen() answers
+        NULL here, as it would when no memo file exists."""
+        def on_entry(uc, address, size, _):
+            esp = uc.reg_read(UC_X86_REG_ESP)
+            caller = struct.unpack("<I", bytes(uc.mem_read(esp, 4)))[0]
+            uc.reg_write(UC_X86_REG_ESP, esp + 4)
+            uc.reg_write(UC_X86_REG_EAX, ret & 0xFFFFFFFF)
+            uc.reg_write(UC_X86_REG_EIP, caller)
+        self.uc.hook_add(UC_HOOK_CODE, on_entry, begin=va, end=va)
+
     def malloc(self, size):
         addr = self.heap_next
         self.heap_next += (size + 15) & ~15
@@ -304,16 +327,17 @@ class GdiModel:
 
     def __init__(self, e, size_of=None):
         self.e = e
-        self.size_of = size_of or (lambda res_id: None)      # resource id -> (w, h)
+        self.size_of = size_of or (lambda res_id: None)      # resource id -> (w, h); None = no such bitmap
         self.selected = {}                                    # dc -> selected handle
-        self.blits = []                                       # Blits of the current message
-        self.out_of_bounds = []                               # Blits reading outside their bitmap
+        self.blits = []                                       # Blit of the current message
+        self.out_of_bounds = []                               # Blit reading outside their bitmap
         self.odd = []                                         # calls the model cannot make sense of
 
     def api(self, name, a):
         if name in ("LoadBitmapA", "LoadImageA"):
             res_id = a[1] if name == "LoadBitmapA" else a[3]
-            return 0x10000 + (res_id & 0xFFFF) if res_id <= 0xFFFF else 0
+            # NULL for a resource the EXE does not have, as the real LoadBitmapA answers
+            return 0x10000 + (res_id & 0xFFFF) if res_id <= 0xFFFF and self.size_of(res_id) else 0
         if name == "CreateCompatibleDC":
             hdc = self.e.new_handle()
             self.selected[hdc] = 0
@@ -324,10 +348,11 @@ class GdiModel:
             return self.e.new_handle()
         if name == "SelectObject":
             hdc, obj = a[0], a[1]
-            if hdc in self.selected:
+            if hdc in self.selected and obj:
                 prev, self.selected[hdc] = self.selected[hdc], obj
                 return prev
-            self.odd.append(("SelectObject", a))
+            if hdc not in self.selected:
+                self.odd.append(("SelectObject", a))
             return 0xFFFFFFFF                                # HGDI_ERROR: the selection is left alone
         if name == "BitBlt":
             blit = Blit(a[1], a[2], a[3], a[4], self.bitmap_of(a[5]), a[6], a[7], a[8])
@@ -344,7 +369,7 @@ class GdiModel:
         return 1
 
     def bitmap_of(self, hdc):
-        """Resource id of the bitmap selected into DC `hdc` (None if unknown)."""
+        """Resource id of the bitmap selected into DC `hdc` (None if unknown or none)."""
         handle = self.selected.get(hdc)
         return handle - 0x10000 if handle is not None and handle >= 0x10000 else None
 
@@ -416,6 +441,185 @@ class DigitalOracle:
         """What the screen shows after a timer tick at `now`: tick + the WM_PAINT it invalidates."""
         self.timer(now)
         return self.message(WM_PAINT)
+
+
+def _s32(v):
+    return v - 0x100000000 if v & 0x80000000 else v
+
+
+class CalendarOracle:
+    """The original CALENDAR<n> window procedures (the month window and its "memo" pop-up), interpreted
+    over the handle-level GDI model.  CALENDAR1 and CALENDAR2 share their code and global addresses and
+    differ only in constants, so everything below is the same for both.
+
+    The month on display and "today" are the two inputs of a frame: show() walks there one month at a
+    time, exactly as the ◀ ▶ buttons do (each step rebuilds the day grid in the original), set_today()
+    writes the date the original read once in WM_CREATE.  grid() returns what the original computed:
+    42 cells of day number and day type (0 weekday, 1 Saturday, 2 Sunday, 3 holiday).
+
+    The original only accepts the years 2000..2010: outside them the grid builder answers FALSE and the
+    month does not change - which on a machine set to any later year made the window destroy itself on
+    creation."""
+
+    MAIN_WNDPROC, MEMO_WNDPROC, ACTION, FOPEN, REGION_BUILDER = 0x401AA0, 0x4027A0, 0x401210, 0x40300E, 0x401740
+    G_DAY, G_TYPE = 0x411338, 0x41149C                 # 42 bytes each
+    G_SHOW_Y, G_SHOW_M = 0x4115A0, 0x4115A4
+    G_TODAY_Y, G_TODAY_M, G_TODAY_D = 0x411368, 0x41136C, 0x411370
+    G_SEL_Y, G_SEL_M, G_SEL_D = 0x411490, 0x411494, 0x411498
+    G_MEMO, MEMO_RECORD = 0x40DCB8, 450                # 31 records of 450 bytes, one per day
+    WM_DRAWITEM, WM_LBUTTONDOWN = 0x002B, 0x0201
+
+    def __init__(self, variant, today=(2003, 2, 23)):
+        self.variant = variant
+        self.e = PeEmu("CALENDAR/CALENDAR%d.EXE" % variant)
+        self.hwnd, self.memo_hwnd, self.inst, self.paint_dc = 0x100, 0x200, 0x400000, 0x777
+        self.today = today
+        self.cursor = (0, 0)
+        self.screen = (1920, 1080)                      # GetSystemMetrics(0 / 1)
+        self.windows, self.classes = [], []             # every CreateWindowExA / RegisterClassExA
+        self.texts = []                                 # SetWindowTextA texts of the current message
+        self.gdi = GdiModel(self.e, lambda res_id: bitmap_size(self.e.pe, res_id))
+        self.e.on_api = self.api
+        self.e.stub_function(self.FOPEN, 0)             # no memo file exists in the emulator
+        # The region builder (0x401740) copies the loaded bitmap into a compatible bitmap and reads it
+        # back with one GetPixel per pixel to cut a window region out of the colour key.  Its result is
+        # not part of any recorded frame, and the model's DCs do not carry pixel copies, so it is
+        # skipped: the rebuild derives the same shape from the key colour itself.
+        self.e.stub_function(self.REGION_BUILDER, 0)
+        self.message(WM_CREATE, self.inst)
+
+    def api(self, name, a):
+        e = self.e
+        if name == "GetLocalTime":
+            y, m, d = self.today
+            e.wr(a[0], struct.pack("<8H", y, m, 0, d, 0, 0, 0, 0))
+            return 0
+        if name == "GetWindowLongA":
+            return self.inst if a[1] == 0xFFFFFFFA else 0            # GWL_HINSTANCE
+        if name == "GetCursorPos":
+            e.wr(a[0], struct.pack("<ii", *self.cursor))
+            return 1
+        if name == "BeginPaint":
+            e.wr(a[1], struct.pack("<I", self.paint_dc))             # ps.hdc
+            return self.paint_dc
+        if name == "CreateWindowExA":
+            win = {"class": e.cstr(a[1], 64).decode("ascii", "replace"), "text": e.cstr(a[2], 64) if a[2] else b"",
+                   "style": a[3], "x": _s32(a[4]), "y": _s32(a[5]), "w": _s32(a[6]), "h": _s32(a[7]),
+                   "parent": a[8], "id": a[9]}
+            win["hwnd"] = e.new_handle()
+            self.windows.append(win)
+            return win["hwnd"]
+        if name == "RegisterClassExA":
+            wc = a[0]                                                 # WNDCLASSEXA: wndproc +8, name +40
+            self.classes.append({"name": e.cstr(e.u32(wc + 40)).decode("ascii", "replace"), "wndproc": e.u32(wc + 8),
+                                 "style": e.u32(wc + 4)})
+            return 1
+        if name == "SetWindowTextA":
+            self.texts.append(e.cstr(a[1]).decode("cp932", "replace") if a[1] else "")
+            return 1
+        if name == "SendMessageA":
+            self.events.append(("SendMessageA", [_s32(v) for v in a[:3]]))
+            return 0
+        if name in ("PatBlt", "SetWindowRgn", "SetWindowPos", "Shell_NotifyIconA", "DestroyWindow", "PostQuitMessage",
+                    "InvalidateRect", "PostMessageA", "SetForegroundWindow", "TrackPopupMenu", "ShowWindow",
+                    "GetWindowRect"):
+            self.events.append((name, [_s32(v) for v in a]))
+            return 1
+        if name == "GetSystemMetrics":
+            return self.screen[a[0]] if 0 <= a[0] < 2 else 0
+        if name == "HeapAlloc":
+            return e.malloc(a[2])
+        if name in ("LoadMenuA", "GetSubMenu", "CreatePolyPolygonRgn", "CreateFontA", "LoadIconA", "LoadCursorA"):
+            return e.new_handle()
+        if name == "DefWindowProcA":
+            return 1                                                  # WM_NCHITTEST of a plain popup: HTCLIENT
+        return self.gdi.api(name, a)
+
+    # ------------------------------------------------------------------ the month window
+    def message(self, msg, wparam=0, lparam=0):
+        self.gdi.blits, self.events, self.texts = [], [], []
+        self.e.call(self.MAIN_WNDPROC, [self.hwnd, msg, wparam, lparam])
+        return list(self.gdi.blits)
+
+    def paint(self):
+        """One WM_PAINT of the month window; -> [Blit] (plate, plaques, day numbers, today's marker)."""
+        return self.message(WM_PAINT)
+
+    def draw_item(self, ctl_id, selected):
+        """WM_DRAWITEM for one of the five owner-drawn buttons; -> [Blit] into the button's DC."""
+        dis = self.e.malloc(48)                                       # DRAWITEMSTRUCT
+        self.e.wr(dis, struct.pack("<7I", 0, ctl_id, 0, 1, 1 if selected else 0, 0x300, self.paint_dc) +
+                  struct.pack("<4iI", 0, 0, 0, 0, 0))
+        return self.message(self.WM_DRAWITEM, ctl_id, dis)
+
+    def shown(self):
+        return self.e.u32(self.G_SHOW_Y), self.e.u32(self.G_SHOW_M)
+
+    def selected(self):
+        return tuple(_s32(self.e.u32(va)) for va in (self.G_SEL_Y, self.G_SEL_M, self.G_SEL_D))
+
+    def grid(self):
+        """What the original computed for the month on display: (year, month, days[42], types[42])."""
+        y, m = self.shown()
+        return y, m, list(self.e.rd(self.G_DAY, 42)), list(self.e.rd(self.G_TYPE, 42))
+
+    def step(self, action):
+        """One button press (1 ◀ month, 2 ▶ month, 3 ◀ year, 4 ▶ year; 0 = today); -> TRUE if in range.
+        The original's signature is (int* year_month, int action)."""
+        return self.e.call(self.ACTION, [self.G_SHOW_Y, action]) & 0xFF
+
+    def show(self, year, month):
+        """Walk to (year, month) one ◀ / ▶ press at a time, as the buttons do; each step rebuilds the grid.
+        False when the original would refuse (outside 2000/1 .. 2010/12).  The buttons never ask for such
+        a step; the function behind them would move the month and then fail to rebuild the grid."""
+        if not (2000, 1) <= (year, month) <= (2010, 12):
+            return False
+        for _ in range(400):
+            current = self.shown()
+            if current == (year, month):
+                return True
+            self.step(1 if current > (year, month) else 2)
+            if self.shown() == current:
+                return False
+        return False
+
+    def set_today(self, year, month, day):
+        for va, v in ((self.G_TODAY_Y, year), (self.G_TODAY_M, month), (self.G_TODAY_D, day)):
+            self.e.set_u32(va, v)
+
+    def click(self, x, y):
+        """WM_LBUTTONDOWN at client (x, y) on a window with nothing selected: -> (year, month, day) the
+        original selected afterwards, or None when the click did not reach the grid.  An empty cell
+        selects day 0; the strip right of the grid and its last row make the original read past its
+        42-cell array and "select" whatever byte lies there."""
+        for va in (self.G_SEL_Y, self.G_SEL_M, self.G_SEL_D):
+            self.e.set_u32(va, 0)
+        self.cursor = (x, y)
+        self.message(self.WM_LBUTTONDOWN)
+        return self.selected() if self.e.u32(self.G_SEL_Y) else None
+
+    # ------------------------------------------------------------------ the memo window
+    def memo_message(self, msg, wparam=0, lparam=0):
+        self.gdi.blits, self.events, self.texts = [], [], []
+        self.e.call(self.MEMO_WNDPROC, [self.memo_hwnd, msg, wparam, lparam])
+        return list(self.gdi.blits)
+
+    def memo_create(self):
+        return self.memo_message(WM_CREATE, self.inst)
+
+    def memo_paint(self):
+        return self.memo_message(WM_PAINT)
+
+    def memo_draw(self, ctl_id, selected):
+        """WM_DRAWITEM for SAVE (1010) or EXIT (1011); -> [Blit] into the button's DC."""
+        dis = self.e.malloc(48)
+        self.e.wr(dis, struct.pack("<7I", 0, ctl_id, 0, 1, 1 if selected else 0, 0x300, self.paint_dc) +
+                  struct.pack("<4iI", 0, 0, 0, 0, 0))
+        return self.memo_message(self.WM_DRAWITEM, ctl_id, dis)
+
+    def set_memo(self, day, text):
+        """Bytes of the memo of `day` (1..31), where the original keeps them."""
+        self.e.wr(self.G_MEMO + self.MEMO_RECORD * (day - 1), text + b"\0" * (self.MEMO_RECORD - len(text)))
 
 _cache = {}
 

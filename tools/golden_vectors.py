@@ -234,6 +234,119 @@ def write_digital():
        + lines)
 
 
+# ---------------------------------------------------------------- calendar
+
+from emu import CalendarOracle
+import calendar_model as cm
+
+WM_COMMAND = 0x0111
+# months whose click mapping is recorded: starts Saturday / Sunday / Saturday with six rows / Thursday / Sunday
+CLICK_MONTHS = ((2003, 2), (2000, 10), (2000, 7), (2001, 2), (2002, 9))
+# (month, today) pairs whose paint plan is recorded
+PLAN_FRAMES = (((2003, 2), (2003, 2, 23)), ((2000, 10), (2000, 10, 1)), ((2001, 12), (2001, 12, 31)),
+               ((2008, 5), (2008, 5, 6)), ((2009, 9), (2009, 9, 23)), ((2010, 12), (1900, 1, 1)),
+               ((2000, 1), (2000, 1, 1)), ((2005, 7), (2005, 7, 18)))
+NAVIGATIONS = (((2003, 2), [1004] * 3 + [1001] * 2 + [1003] + [1002] * 3 + [1001, 1002] + [1003] * 3),
+               ((2000, 1), [1003, 1001, 1004, 1002]), ((2010, 12), [1004, 1002, 1003, 1001]),
+               ((2000, 6), [1001] * 3 + [1002] * 3), ((2010, 1), [1002, 1002] * 2 + [1001] * 3),
+               ((2005, 12), [1004, 1001, 1003, 1002, 1004, 1001]), ((2000, 2), [1003, 1003, 1002, 1001]),
+               ((2005, 1), [1003, 1003, 1002, 1002, 1003, 1004, 1003, 1001, 1004]))   # back across New Year
+
+
+def calendar_grids():
+    """-> lines.  Grids, button navigation, click mapping and paint plans of the ORIGINAL calendars
+    (both variants; the emulator's answer must equal the disassembly transcription month by month),
+    plus the law model's grids for every month of 2000..2099."""
+    oracles = {v: CalendarOracle(v, today=(2000, 1, 1)) for v in (1, 2)}
+    lines = []
+    for y in range(2000, 2011):
+        for m in range(1, 13):
+            grids = []
+            for v in (1, 2):
+                assert oracles[v].show(y, m), (v, y, m)
+                gy, gm, day, type_ = oracles[v].grid()
+                assert (gy, gm) == (y, m)
+                grids.append((day, list(type_)))
+            assert grids[0] == grids[1], ("the two originals disagree", y, m)
+            day, type_ = grids[0]
+            first, days = day.index(1), max(day)
+            assert (first, days, day, type_) == cm.grid_original(y, m), ("transcription disagrees", y, m)
+            lines.append("G %d %d %d %d %s" % (y, m, first, days, "".join(map(str, type_))))
+    for y in range(2000, 2100):
+        for m in range(1, 13):
+            first, days, _day, type_ = cm.grid_law(y, m)
+            lines.append("L %d %d %d %d %s" % (y, m, first, days, "".join(map(str, type_))))
+    for (y, m), cmds in NAVIGATIONS:
+        results = []
+        for v in (1, 2):
+            o = oracles[v]
+            assert o.show(y, m)
+            out = []
+            for cmd in cmds:
+                o.message(WM_COMMAND, cmd)
+                out.append("%d-%d" % o.shown())
+            results.append(out)
+        assert results[0] == results[1]
+        lines.append("N %d %d %s %s" % (y, m, ",".join(map(str, cmds)), " ".join(results[0])))
+    for v in (1, 2):
+        o = oracles[v]
+        for (y, m), today in PLAN_FRAMES:
+            assert o.show(y, m)
+            o.set_today(*today)
+            plan = [b for b in o.paint() if b.bmp is not None]          # without the final present
+            assert not o.gdi.out_of_bounds and not o.gdi.odd, (v, y, m, o.gdi.out_of_bounds, o.gdi.odd)
+            blits = " ".join("%d,%d,%d,%d,%d,%d,%d,%x" % (b.x, b.y, b.w, b.h, b.bmp, b.sx, b.sy, b.rop) for b in plan)
+            lines.append("P %d %d %d %d %d %d %s" % ((v, y, m) + today + (blits,)))
+        memo_plans = []
+        o.memo_create()                                                   # loads its bitmaps and creates its controls
+        for sel in ((2001, 12, 29), (2000, 1, 1), (2010, 9, 3), (2005, 10, 20)):
+            o.e.set_u32(o.G_SEL_Y, sel[0])
+            o.e.set_u32(o.G_SEL_M, sel[1])
+            o.e.set_u32(o.G_SEL_D, sel[2])
+            plan = o.memo_paint()
+            blits = " ".join("%d,%d,%d,%d,%d,%d,%d,%x" % (b.x, b.y, b.w, b.h, b.bmp, b.sx, b.sy, b.rop) for b in plan)
+            memo_plans.append((sel, blits))
+        if v == 1:
+            memo_v1 = memo_plans
+            lines += ["M 1 %d %d %d %s" % (sel + (blits,)) for sel, blits in memo_plans]
+        else:
+            assert memo_plans == memo_v1, "the memo windows of the two originals differ"
+        plate = o.paint()[0]
+        for (y, m) in CLICK_MONTHS:
+            assert o.show(y, m)
+            for py in range(plate.h):
+                start, current = 0, o.click(0, py)
+                for px in range(1, plate.w + 1):
+                    sel = o.click(px, py) if px < plate.w else object()
+                    if sel != current:
+                        if current is not None:
+                            lines.append("C %d %d %d %d %d %d %d" % ((v, py, start, px - 1) + current))
+                        start, current = px, sel
+    return lines
+
+
+def write_calendar():
+    rows = calendar_grids()
+    write("calendar_grids.txt", [
+        "Golden vectors of the original CALENDAR<n>.EXE, recorded through tools/emu.py (its window",
+        "procedures interpreted by Unicorn over a handle-level GDI model) and cross-checked against the",
+        "disassembly transcription in tools/calendar_model.py month by month.",
+        "G y m first days types   original month grid: first weekday (0 = Sunday), days, 42 day types",
+        "                         (0 weekday, 1 Saturday, 2 Sunday, 3 holiday) of both variants",
+        "L y m first days types   the law (tools/calendar_model.py grid_law) for every month of 2000..2099",
+        "N y m ids results        WM_COMMAND button ids from month (y, m), then the month shown after each",
+        "                         (1001 / 1002 = previous / next year, 1003 / 1004 = previous / next month)",
+        "P v y m ty tm td blits   WM_PAINT plan with that month shown and \"today\" at ty-tm-td (1900-1-1 =",
+        "                         none); blit = x,y,w,h,bmp,sx,sy,rop, in the original's order",
+        "M v y m d blits          the memo window's WM_PAINT plan for the selected date (both variants share it)",
+        "C v y x0 x1 sy sm sd     a click at client row y, x in [x0, x1], leaves (sy, sm, sd) selected;",
+        "                         day 0 = an empty cell; values outside 1..31 are the original reading past",
+        "                         its 42-cell array (the strip right of the grid and its last row)",
+        "The original accepts the years 2000..2010 only.  Where its holiday rules were wrong for its own",
+        "years (it misses the 6 May 2008 and 2009) the law lines differ from the G lines on purpose.",
+    ], rows)
+
+
 def main():
     crosscheck()
     wanted = sys.argv[1:]
@@ -246,6 +359,8 @@ def main():
         ], analog_hands())
     if not wanted or "digital" in wanted:
         write_digital()
+    if not wanted or "calendar" in wanted:
+        write_calendar()
 
 
 if __name__ == "__main__":
