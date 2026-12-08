@@ -75,7 +75,20 @@ def test_golden_analog():
     return ("PASS" if rc == 0 else "FAIL"), out
 
 
-TESTS = [("emu.selftest", test_emu_selftest), ("golden.analog_hands", test_golden_analog)]
+def test_i18n_detect():
+    """Language detection: tag matching, and the system-list path round a thousand times (it used
+    to overrun its heap buffer on every call)."""
+    bin_dir, inc_dir, env = toolchain_env()
+    built = console_exe(bin_dir, env, "i18n_detect_runner", ["tests/i18n_detect_runner.cpp", "src/app/i18n.cpp",
+                                                             "src/i18n/strings_gen.cpp"])
+    if isinstance(built, tuple):
+        return "FAIL", built[1]
+    rc, out = run([str(built)], env)
+    return ("PASS" if rc == 0 else "FAIL"), out
+
+
+TESTS = [("emu.selftest", test_emu_selftest), ("golden.analog_hands", test_golden_analog),
+         ("i18n.detect", test_i18n_detect)]
 
 
 def main():

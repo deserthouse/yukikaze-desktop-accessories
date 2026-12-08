@@ -44,7 +44,11 @@ Lang Detect(const std::wstring& override_lang) {
     if (pref) {
         ULONG num = 0, size = 0;
         if (pref(MUI_LANGUAGE_NAME, &num, NULL, &size) || GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
-            std::vector<wchar_t> buf(size / 2 + 2, 0);
+            // The documented unit of `size` is bytes, but Windows 10/11 fills in the CHARACTER count
+            // ("zh-CN\0en-US\0\0" = 13) while writing UTF-16 (26 bytes).  Size the buffer for
+            // either convention: half of it once wrote ten bytes past a 16-byte heap block on every
+            // start without --lang.
+            std::vector<wchar_t> buf(size + 2, 0);
             if (pref(MUI_LANGUAGE_NAME, &num, &buf[0], &size)) {
                 const wchar_t* p = &buf[0];
                 for (ULONG i = 0; i < num && *p; i++) {

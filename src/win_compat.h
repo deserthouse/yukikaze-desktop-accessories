@@ -64,7 +64,10 @@ WINGDIAPI BOOL WINAPI TransparentBlt(HDC, int, int, int, int, HDC, int, int, int
 #define NIN_BALLOONTIMEOUT (WM_USER + 4)
 #endif
 #ifndef MUI_LANGUAGE_NAME
-#define MUI_LANGUAGE_NAME 0x4
+// GetUserPreferredUILanguages output formats.  0x4 is the ID format ("0409"): with it the function
+// answers "0409\00804\0" where the caller expects "en-US\0zh-CN\0".
+#define MUI_LANGUAGE_ID 0x4
+#define MUI_LANGUAGE_NAME 0x8
 #endif
 typedef wchar_t* PZZWSTR;
 #ifndef LANG_ZH_CN
