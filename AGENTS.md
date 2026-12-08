@@ -22,6 +22,10 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
    `--desktop <私有桌面名>` 自行加入私有桌面，失败即退出），且测试模式（带 `--quit-after`）默认不建托盘
    图标。原因：本沙箱里 `STARTUPINFO.lpDesktop` 不生效，子进程会落到 `WinSta0\Default`，且被杀进程的
    托盘图标会残留成"幽灵"。
+   **截图台进程本身就跑在 `WinSta0\Default`（用户真实桌面）上**：任何会建窗口的探针/脚本（消息框、
+   EDIT、静态窗口……）必须先在**那个线程**上 `SetThreadDesktop(私有桌面)` 再调用 UI API，并带"窗口没在
+   私有桌面上出现就 `os._exit` 自杀"的保险（2026-12-09 事故：探针线程没切桌面，测试消息框在用户桌面
+   上挂了约 2–3 分钟直到进程被杀）。`WS_CHILD` 窗口没有父窗口创建必败（`CreateWindowExW` 返回 NULL）。
 4. **工具链用 8.3 短路径**：`C:\PROGRA~2\CodeBlocks\MinGW\bin`（windres 从自身未加引号的路径起预处理器，
    路径带空格即坏）；编译/链接前把该 bin 目录放进子进程 PATH。
 5. 依赖只装在项目 `.venv`，新增即登记 `requirements.txt`；不引入第三方二进制。
@@ -39,6 +43,7 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py list          # 截图用例清单
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py analog_scales  # 某个用例 -> tests/out/shots/*.png
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py digital_exact   # 像素级对拍（需原件 + unicorn）
+.venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py memo_exact memo_flow memo_import   # 备忘：对拍 / 真实控件流程 / 导入
 .venv/Scripts/python.exe -I -X utf8 tools/emu.py <变体> <时> <分> <秒>    # 原版 ANALOG WM_PAINT 的指针多边形
 ```
 
@@ -58,3 +63,17 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 - 原版 `fsin/fcos` 运行在 MSVC 控制字 `0x27F`（53 位）下；Unicorn 默认控制字是 0（24 位），录制前必须设置。
 - 记录器 `tools/emu.py` 的 stdcall 参数表必须准确（BitBlt 是 9 个参数）：错了不会当场报错。参考侧的
   工具也会错——先验证仪器，再下根因结论。
+- **面向用户的消息框一律用 `app::MessageDlg`，不用系统 `MessageBox`**：本机（Windows 11 10.0.28000）上
+  系统消息框的按钮文字**不跟随** `SetThreadUILanguage`（实测英文线程仍是"确定"，且 OK 的控件 id 是 2）；
+  公共文件对话框则跟随（日/中/英的"打开/取消"都对）。启动参数错误那几条英文 `MessageBox` 是初始化前的
+  诊断，保留系统框。
+- 备忘（`src/accessories/calendar_memo*`）：存在 `<设置目录>\memo\YYYYMM.txt`（UTF-8，标题行 + `:日` +
+  制表符前缀的正文行；内存里 CRLF、文件里 LF），写入走临时文件 + `MoveFileEx`；读不懂的月份只读、永不
+  覆写；旧版 `<yyyy><mm>.dat`（13950 字节、31×450、CP932）由托盘菜单导入。两个日历共用同一目录。
+  私有桌面上**驱动不了资源管理器式的文件对话框**（投递的确认消息一律无效），所以流程里"选完之后"的
+  部分用 `--show import=<文件夹>` 走通，"点 Open"那一步留给真实桌面抽检。
+- 截图台仪器事实：`EM_ISREADONLY`(0xBF) 在本机对只读编辑框也回 0——只读状态读样式位 `ES_READONLY`
+  （0x0800）；`EM_SETREADONLY` 是 0xCF（把它当查询会顺手把编辑框改成可写并回 TRUE）。帧转储文件末尾
+  带 u32 序号，内容相同的两帧才分得清新旧。
+- 日文界面备忘字体是原版的 14px MS Gothic 位图字形（行距紧属正常）。字体名用英文 "MS Gothic"：日文名
+  "ＭＳ ゴシック" 在 14px 下实现出的字形行间无空隙。
