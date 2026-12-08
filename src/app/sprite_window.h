@@ -57,6 +57,8 @@ protected:
     void RestorePosition(POINT default_logical);
     void RestorePositionPx(POINT default_physical);   // default anchored to the screen, not to the scale
     void SavePosition();
+    // Where the originals put a new accessory: the bottom-right corner of the primary work area.
+    POINT BottomRightOfWorkArea(int width, int height) const;
     void SetTimerMs(int id, int ms) { SetTimer(hwnd_, static_cast<UINT_PTR>(id), static_cast<UINT>(ms), NULL); }
     void KillTimerId(int id) { KillTimer(hwnd_, static_cast<UINT_PTR>(id)); }
 

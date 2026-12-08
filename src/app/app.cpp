@@ -231,6 +231,18 @@ uint64_t millis() {
 
 bool clock_fixed() { return g_opt.fixed_time; }
 
+void AddSeconds(SYSTEMTIME* t, int seconds) {
+    FILETIME ft;
+    SystemTimeToFileTime(t, &ft);
+    ULARGE_INTEGER value;
+    value.LowPart = ft.dwLowDateTime;
+    value.HighPart = ft.dwHighDateTime;
+    value.QuadPart = static_cast<ULONGLONG>(static_cast<LONGLONG>(value.QuadPart) + seconds * 10000000LL);
+    ft.dwLowDateTime = value.LowPart;
+    ft.dwHighDateTime = value.HighPart;
+    FileTimeToSystemTime(&ft, t);
+}
+
 std::wstring exe_dir() {
     wchar_t path[MAX_PATH * 2];
     DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH * 2);

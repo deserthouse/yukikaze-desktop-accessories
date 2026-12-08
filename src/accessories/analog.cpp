@@ -22,16 +22,8 @@ void AnalogClock::LoadDial() {
     }
 }
 
-// The original started in the bottom-right corner of the work area; keep that as the default.
 POINT AnalogClock::DefaultPosition() const {
-    RECT work;
-    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) {
-        work.left = work.top = 0;
-        work.right = GetSystemMetrics(SM_CXSCREEN);
-        work.bottom = GetSystemMetrics(SM_CYSCREEN);
-    }
-    POINT p = { work.right - app::S(dial_.width()), work.bottom - app::S(dial_.height()) };
-    return p;
+    return BottomRightOfWorkArea(app::S(dial_.width()), app::S(dial_.height()));
 }
 
 void AnalogClock::OnCreated() {

@@ -229,18 +229,20 @@ void SpriteWindow::Present() {
 
 // "YKD1" + uint32 width + uint32 height + width*height premultiplied BGRA pixels, top-down.  The screenshot
 // harness reads it to review a frame with its real alpha (PrintWindow flattens transparency to black).
+// Written to a temp file and renamed, so a reader never sees a half-written frame.
 void SpriteWindow::DumpFrame() const {
     if (buf_.empty())
         return;
-    FILE* f = _wfopen(app::opt().dump.c_str(), L"wb");
+    const std::wstring part = app::opt().dump + L".part";
+    FILE* f = _wfopen(part.c_str(), L"wb");
     if (!f)
         return;
     const uint32_t w = static_cast<uint32_t>(buf_.width()), h = static_cast<uint32_t>(buf_.height());
-    fwrite("YKD1", 1, 4, f);
-    fwrite(&w, 4, 1, f);
-    fwrite(&h, 4, 1, f);
-    fwrite(buf_.bytes(), 4, static_cast<size_t>(w) * h, f);
-    fclose(f);
+    bool ok = fwrite("YKD1", 1, 4, f) == 4 && fwrite(&w, 4, 1, f) == 1 && fwrite(&h, 4, 1, f) == 1
+              && fwrite(buf_.bytes(), 4, static_cast<size_t>(w) * h, f) == static_cast<size_t>(w) * h;
+    ok = (fclose(f) == 0) && ok;
+    if (ok)
+        MoveFileExW(part.c_str(), app::opt().dump.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 }
 
 void SpriteWindow::SetTopmost(bool on) {
@@ -314,6 +316,17 @@ void SpriteWindow::PopupMenu(POINT screen) {
     SetForegroundWindow(hwnd_);                     // lets the menu close when the user clicks outside
     TrackPopupMenu(menu.get(), TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, hwnd_, NULL);
     PostMessageW(hwnd_, WM_NULL, 0, 0);
+}
+
+POINT SpriteWindow::BottomRightOfWorkArea(int width, int height) const {
+    RECT work;
+    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) {
+        work.left = work.top = 0;
+        work.right = GetSystemMetrics(SM_CXSCREEN);
+        work.bottom = GetSystemMetrics(SM_CYSCREEN);
+    }
+    POINT p = { work.right - width, work.bottom - height };
+    return p;
 }
 
 void SpriteWindow::RestorePosition(POINT default_logical) {

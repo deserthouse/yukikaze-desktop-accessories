@@ -52,6 +52,7 @@ inline POINT S(POINT v) { POINT r = { MulDiv(v.x, scale().num, scale().den), Mul
 inline RECT S(RECT v) { RECT r = { S(v.left), S(v.top), S(v.right), S(v.bottom) }; return r; }
 
 SYSTEMTIME now();                                  // honours a fixed test time
+void AddSeconds(SYSTEMTIME* t, int seconds);       // calendar-safe second arithmetic
 uint64_t millis();                                 // monotonic milliseconds
 bool clock_fixed();                                // true while --time pins the clock
 

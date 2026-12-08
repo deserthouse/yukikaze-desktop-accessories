@@ -75,6 +75,17 @@ def test_golden_analog():
     return ("PASS" if rc == 0 else "FAIL"), out
 
 
+def test_golden_digital():
+    """Every BitBlt plan of the four original digital clocks, frame by frame, against FlipClock."""
+    bin_dir, inc_dir, env = toolchain_env()
+    built = console_exe(bin_dir, env, "digital_golden_runner",
+                        ["tests/digital_golden_runner.cpp", "src/accessories/digital_plan.cpp"])
+    if isinstance(built, tuple):
+        return "FAIL", built[1]
+    rc, out = run([str(built), str(ROOT / "tests" / "golden" / "digital_frames.txt")], env)
+    return ("PASS" if rc == 0 else "FAIL"), out
+
+
 def test_i18n_detect():
     """Language detection: tag matching, and the system-list path round a thousand times (it used
     to overrun its heap buffer on every call)."""
@@ -88,7 +99,7 @@ def test_i18n_detect():
 
 
 TESTS = [("emu.selftest", test_emu_selftest), ("golden.analog_hands", test_golden_analog),
-         ("i18n.detect", test_i18n_detect)]
+         ("golden.digital_frames", test_golden_digital), ("i18n.detect", test_i18n_detect)]
 
 
 def main():
