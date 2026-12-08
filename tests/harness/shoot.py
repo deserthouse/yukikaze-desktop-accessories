@@ -15,6 +15,7 @@ Pure stdlib (ctypes); the app itself is always given --quit-after as a safety ne
 import ctypes
 import datetime
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -137,8 +138,9 @@ class Surface:
 
 
 def from_dump(path):
-    """A frame the app wrote with --dump: "YKD1" + u32 width + u32 height (12 bytes) + premultiplied BGRA.
-    Returns None while the file is incomplete (the app may still be writing it)."""
+    """A frame the app wrote with --dump: "YKD1" + u32 width + u32 height (12 bytes) + premultiplied BGRA
+    + u32 serial (surf.serial; None for a file without one).  Returns None while the file is incomplete
+    (the app may still be writing it)."""
     data = Path(path).read_bytes()
     if data[:4] != b"YKD1":
         raise ValueError("not a YKD1 frame: %s" % path)
@@ -147,6 +149,7 @@ def from_dump(path):
         return None
     surf = Surface(w, h)
     surf.load(data[12:12 + w * h * 4])
+    surf.serial = struct.unpack_from("<I", data, 12 + w * h * 4)[0] if len(data) >= 16 + w * h * 4 else None
     return surf
 
 
@@ -424,6 +427,13 @@ def run_case(name, args, want_windows=1, menu=False, settle=0.9, background=0x00
 
 
 _ti(user32.GetWindowLongW, wt.HWND, ctypes.c_int)
+_ti(user32.FindWindowExW, wt.HWND, wt.HWND, wt.LPCWSTR, wt.LPCWSTR)
+user32.FindWindowExW.restype = wt.HWND
+_ti(user32.GetWindowRgn, wt.HWND, wt.HANDLE)
+_ti(gdi32.CreateRectRgn, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int)
+gdi32.CreateRectRgn.restype = wt.HANDLE
+_ti(gdi32.PtInRegion, wt.HANDLE, ctypes.c_int, ctypes.c_int)
+_ti(gdi32.DeleteObject, wt.HANDLE)
 
 BASE = ["--time", "2026-12-09T10:10:30", "--pos", "100,100", "--lang", "ja", "--settings-dir", "settings"]
 
@@ -651,12 +661,26 @@ def case_digital_dialogs(_):
 
 
 # ------------------------------------------------------------------ calendars
-WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON = 0x0201, 0x0202, 0x0001
+WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, MK_LBUTTON = 0x0201, 0x0202, 0x0200, 0x0001
 BUTTON_IDS = (1000, 1001, 1002, 1003, 1004)        # close, previous / next year, previous / next month
 
 
 def calendar_date(date):
     return "%04d-%02d-%02dT10:10:30" % date
+
+
+def post_steps(hwnd, steps, pause=0.12, scale=1.0):
+    """Posts mouse `steps` to a window: [("click", x, y) | ("down", x, y) | ("up", x, y) | ("move", x, y)]
+    with logical client coordinates (scaled to the window's by `scale`)."""
+    for step in steps:
+        for kind in (("down", "up") if step[0] == "click" else (step[0],)):
+            msg = {"down": WM_LBUTTONDOWN, "up": WM_LBUTTONUP, "move": WM_MOUSEMOVE}[kind]
+            x, y = int(round(step[1] * scale)), int(round(step[2] * scale))
+            user32.PostMessageW(hwnd, msg, MK_LBUTTON if kind == "down" else 0, ((y & 0xFFFF) << 16) | (x & 0xFFFF))
+            if pause:
+                time.sleep(pause)
+    if pause:
+        time.sleep(pause)
 
 
 def calendar_session(variant, today, steps=(), scale="1", extra=(), settle=0.3):
@@ -672,11 +696,7 @@ def calendar_session(variant, today, steps=(), scale="1", extra=(), settle=0.3):
     try:
         hwnd = app.wait_windows(1)[0]
         time.sleep(settle)
-        for step in steps:
-            for kind in (("down", "up") if step[0] == "click" else (step[0],)):
-                user32.PostMessageW(hwnd, WM_LBUTTONDOWN if kind == "down" else WM_LBUTTONUP,
-                                    MK_LBUTTON if kind == "down" else 0, ((step[2] & 0xFFFF) << 16) | (step[1] & 0xFFFF))
-                time.sleep(0.12)
+        post_steps(hwnd, steps)
         time.sleep(settle)
         return wait_dump(dump)
     finally:
@@ -696,9 +716,10 @@ def calendar_oracle(variant):
 
 
 def calendar_buttons(variant):
-    """{id: (x, y, w, h)} of the original's five button windows: the original's own numbers, read from
-    its WM_CREATE through the emulator."""
-    return {w["id"]: (w["x"], w["y"], w["w"], w["h"]) for w in calendar_oracle(variant).windows if w["class"] == "BUTTON"}
+    """{id: (x, y, w, h)} of the original's five month-window buttons: the original's own numbers, read
+    from its WM_CREATE through the emulator."""
+    return {w["id"]: (w["x"], w["y"], w["w"], w["h"]) for w in calendar_oracle(variant).windows
+            if w["class"] == "BUTTON" and w["id"] in BUTTON_IDS}
 
 
 def centre(rect):
@@ -724,6 +745,42 @@ def month_walk(buttons, a, b):
     return steps
 
 
+def keyed_frame(module, res_id):
+    """One of the originals' chroma-keyed bitmaps as its window saw it: the key colour transparent (None)."""
+    plate = exported_bmp(module, res_id)
+    key = plate[0][0]
+    return [[None if c == key else c for c in row] for row in plate]
+
+
+def blit_into(frame, module, b):
+    """One blit (x, y, w, h, bmp, sx, sy, rop) of a recorded plan, applied to the exported bitmap with the
+    same raster operation, clipped as GDI clips it: outside the frame's keyed region and outside the
+    source nothing changes."""
+    x, y, w, h, bmp, sx, sy, rop = b
+    src = exported_bmp(module, bmp)
+    height, width = len(frame), len(frame[0])
+    for j in range(h):
+        for i in range(w):
+            ty, tx, ssy, ssx = y + j, x + i, sy + j, sx + i
+            if not (0 <= ty < height and 0 <= tx < width and 0 <= ssy < len(src) and 0 <= ssx < len(src[0])):
+                continue                                   # GDI leaves the out-of-bitmap part alone
+            p = frame[ty][tx]
+            if p is None:
+                continue
+            s = src[ssy][ssx]
+            if rop == 0xCC0020:
+                frame[ty][tx] = s
+            elif rop == 0x8800C6:
+                frame[ty][tx] = tuple(p[k] & s[k] for k in range(3))
+            else:
+                frame[ty][tx] = tuple(p[k] | s[k] for k in range(3))
+
+
+def frame_rows(frame):
+    """(w, h, rows of (b, g, r, a)): a keyed frame with its transparency made explicit."""
+    return len(frame[0]), len(frame), [[(c[2], c[1], c[0], 255) if c else (0, 0, 0, 0) for c in row] for row in frame]
+
+
 def calendar_reference(variant, plan, pressed=()):
     """The ORIGINAL's month window for one recorded paint plan: the blits applied to the exported
     bitmaps with the same raster operations - everything outside the plate's key stays transparent,
@@ -731,37 +788,14 @@ def calendar_reference(variant, plan, pressed=()):
     -> (w, h, rows of (b, g, r, a))."""
     module = "calendar%d" % variant
     oracle = calendar_oracle(variant)
-    plate = exported_bmp(module, 101)
-    key = plate[0][0]
-    height, width = len(plate), len(plate[0])
-    frame = [[None if c == key else c for c in row] for row in plate]
-
-    def blit(x, y, w, h, bmp, sx, sy, rop):
-        src = exported_bmp(module, bmp)
-        for j in range(h):
-            for i in range(w):
-                ty, tx, ssy, ssx = y + j, x + i, sy + j, sx + i
-                if not (0 <= ty < height and 0 <= tx < width and 0 <= ssy < len(src) and 0 <= ssx < len(src[0])):
-                    continue                                   # GDI leaves the out-of-bitmap part alone
-                p = frame[ty][tx]
-                if p is None:
-                    continue
-                s = src[ssy][ssx]
-                if rop == 0xCC0020:
-                    frame[ty][tx] = s
-                elif rop == 0x8800C6:
-                    frame[ty][tx] = tuple(p[k] & s[k] for k in range(3))
-                else:
-                    frame[ty][tx] = tuple(p[k] | s[k] for k in range(3))
-
+    frame = keyed_frame(module, 101)
     for b in plan:
-        blit(*b)
+        blit_into(frame, module, b)
     buttons = calendar_buttons(variant)
     for ctl_id, (x, y, _w, _h) in sorted(buttons.items()):
         for b in oracle.draw_item(ctl_id, ctl_id in pressed):
-            blit(x + b.x, y + b.y, b.w, b.h, b.bmp, b.sx, b.sy, b.rop)
-    rows = [[(c[2], c[1], c[0], 255) if c else (0, 0, 0, 0) for c in row] for row in frame]
-    return width, height, rows
+            blit_into(frame, module, (x + b.x, y + b.y, b.w, b.h, b.bmp, b.sx, b.sy, b.rop))
+    return frame_rows(frame)
 
 
 def calendar_plans():
@@ -918,6 +952,698 @@ def case_calendar_dialogs(_):
                   run_case("calendar/menu_" + lang, ["--accessory", "calendar1"] + BASE + ["--scale", "1", "--lang", lang], menu=True)
                   if "menu" in c]
     sheet(items, OUT / "calendar_dialogs.png", columns=1, cell=(600, 160), title="CALENDAR menu: ja / zh / en")
+
+
+# ------------------------------------------------------------------ the memo pad
+WM_CHAR, WM_GETTEXT, WM_GETTEXTLENGTH, EM_SETSEL, WM_COMMAND = 0x0102, 0x000D, 0x000E, 0x00B1, 0x0111
+_ti(user32.SetWindowTextW, wt.HWND, wt.LPCWSTR)
+EM_LINESCROLL, EM_GETLINECOUNT, EM_GETFIRSTVISIBLELINE = 0x00B6, 0x00BA, 0x00CE
+CB_GETCOUNT, CB_GETLBTEXT = 0x0146, 0x0148
+ES_READONLY, WS_VSCROLL = 0x0800, 0x00200000            # read from the edit's style: see Pad.edit_readonly
+MEMO_SAVE, MEMO_EXIT, MEMO_EDIT = 1010, 1011, 1012        # the original's control ids
+MEMO_NAME = {MEMO_SAVE: "SAVE", MEMO_EXIT: "EXIT"}
+_ti(gdi32.BitBlt, wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.HDC, ctypes.c_int, ctypes.c_int,
+    wt.DWORD)
+
+
+def memo_serialize(year, month, days):
+    """The memo file of a month as this harness writes it - a second implementation of the format
+    calendar_memo.cpp documents, so that each side is read by the other.  days: {day: text}; a line
+    break in a text is written as one whatever it is in memory."""
+    out = "# Yukikaze calendar memo %d-%02d\n" % (year, month)
+    for day in sorted(days):
+        if days[day]:
+            lines = days[day].replace("\r\n", "\n").split("\n")
+            out += ":%d\n" % day + "".join("\t" + line + "\n" for line in lines)
+    return out.encode("utf-8")
+
+
+def memo_parse(data):
+    """{day: text with \\r\\n} of the bytes of a memo file."""
+    days, current = {}, 0
+    for line in data.decode("utf-8").split("\n"):
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith(":"):
+            current = int(line[1:])
+            days[current] = ""
+            continue
+        assert line.startswith("\t") and current, "not a memo line: %r" % line
+        if days[current]:
+            days[current] += "\r\n"
+        days[current] += line[1:]
+    return days
+
+
+def memo_plans():
+    """The memo pads' paint plans recorded in tests/golden/calendar_grids.txt:
+    [(variant, (year, month, day), blits)]."""
+    out = []
+    for line in (ROOT / "tests" / "golden" / "calendar_grids.txt").read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if parts and parts[0] == "M" and len(parts) > 5 and parts[1].isdigit():       # not the legend line
+            plan = []
+            for item in parts[5:]:
+                f = item.split(",")
+                plan.append(tuple(int(v) for v in f[:7]) + (int(f[7], 16),))
+            out.append((int(parts[1]), (int(parts[2]), int(parts[3]), int(parts[4])), plan))
+    return out
+
+
+def memo_layout(variant):
+    """{id: (x, y, w, h)} of the original memo pad's SAVE, EXIT and edit at the places its WM_CREATE made
+    them: the emulator's record of the original."""
+    oracle = calendar_oracle(variant)
+    if not any(w["class"] == "EDIT" and w["id"] == MEMO_EDIT for w in oracle.windows):
+        oracle.memo_create()
+    return {w["id"]: (w["x"], w["y"], w["w"], w["h"]) for w in oracle.windows
+            if w["class"] in ("BUTTON", "EDIT") and w["id"] in (MEMO_SAVE, MEMO_EXIT, MEMO_EDIT)}
+
+
+def memo_reference(variant, plan, pressed=()):
+    """The ORIGINAL's memo pad for one recorded WM_PAINT plan - paper, then the date - with SAVE / EXIT
+    (the given ids pressed) at the places it made them.  -> (w, h, rows of (b, g, r, a))."""
+    module = "calendar%d" % variant
+    assert all(b[7] == 0xCC0020 for b in plan), "the pad's paint is plain copies"
+    frame = keyed_frame(module, 104)
+    for b in plan[1:]:
+        blit_into(frame, module, b)
+    layout, oracle = memo_layout(variant), calendar_oracle(variant)
+    for ctl_id in (MEMO_SAVE, MEMO_EXIT):
+        x, y = layout[ctl_id][:2]
+        for b in oracle.memo_draw(ctl_id, ctl_id in pressed):
+            blit_into(frame, module, (x + b.x, y + b.y, b.w, b.h, b.bmp, b.sx, b.sy, b.rop))
+    return frame_rows(frame)
+
+
+def capture_region_window(hwnd):
+    """PrintWindow of a window that has a window region (the memo pad): the pixels as the system renders
+    them, the alpha from the region."""
+    surf = capture_printwindow(hwnd, 0x00000000)
+    region = gdi32.CreateRectRgn(0, 0, 0, 0)
+    user32.GetWindowRgn(hwnd, region)
+    data = bytearray(surf.bgra())
+    for y in range(surf.h):
+        for x in range(surf.w):
+            data[(y * surf.w + x) * 4 + 3] = 255 if gdi32.PtInRegion(region, x, y) else 0
+    gdi32.DeleteObject(region)
+    surf.load(bytes(data))
+    return surf
+
+
+def pad_pair_shot(pad):
+    """One picture of the calendar and its pad where they stand relative to each other, as on screen:
+    the calendar from its composed frame (a layered window is not printed), the pad as the system
+    renders it (also left in pad.pad_surf)."""
+    rc_cal, rc_pad = RECT(), RECT()
+    user32.GetWindowRect(pad.cal, ctypes.byref(rc_cal))
+    user32.GetWindowRect(pad.memo, ctypes.byref(rc_pad))
+    x0, y0 = min(rc_cal.left, rc_pad.left), min(rc_cal.top, rc_pad.top)
+    w, h = max(rc_cal.right, rc_pad.right) - x0, max(rc_cal.bottom, rc_pad.bottom) - y0
+    dst = Surface(max(1, w), max(1, h), 0x00E8E8E8)
+    cal = wait_dump(pad.dump)
+    blend(dst, rc_cal.left - x0, rc_cal.top - y0, cal.w, cal.h, cal)
+    pad.pad_surf = capture_region_window(pad.memo)
+    gdi32.BitBlt(dst.dc, rc_pad.left - x0, rc_pad.top - y0, pad.pad_surf.w, pad.pad_surf.h, pad.pad_surf.dc, 0, 0,
+                 0x00CC0020)
+    data = bytearray(dst.bgra())
+    data[3::4] = b"\xff" * (dst.w * dst.h)
+    dst.load(bytes(data))
+    return dst
+
+
+class Pad:
+    """The calendar and its memo pad on a private desktop, both driven by posted messages.  Every frame
+    the app dumps carries a serial, so an action waits for the frame it makes: a frame written anew is
+    told from the previous one even when the two look alike.  `failures` collects what check() found."""
+
+    def __init__(self, variant, today, memos=None, scale="1", extra=(), lang="ja"):
+        self.variant, self.today, self.month, self.lang = variant, today, (today[0], today[1]), lang
+        self.scale = float(scale)
+        self.failures, self.seen, self.cal, self.memo = [], {}, None, None
+        self.pad_frame = None
+        self.folder = OUT / "calendar" / ("memo_%d" % (time.time_ns() & 0x7FFFFFFF))
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.dump = self.folder / "frame.ykd"
+        for (year, month), days in (memos or {}).items():
+            self.put_file(year, month, memo_serialize(year, month, days))
+        self.app = App(["--accessory", "calendar%d" % variant, "--time", calendar_date(today), "--pos", "100,100",
+                        "--scale", str(scale), "--settings-dir", "settings"] + list(extra) + ["--dump", str(self.dump)],
+                       cwd=self.folder)
+
+    def put_file(self, year, month, data):
+        """A month's memo file in the session's settings folder, as it is (bytes)."""
+        path = self.folder / "settings" / "memo" / ("%04d%02d.txt" % (year, month))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def files(self):
+        """{file name: bytes} of the memo files on disk right now."""
+        return {p.name: p.read_bytes() for p in sorted((self.folder / "settings" / "memo").glob("*.txt"))}
+
+    def close(self):
+        try:
+            self.app.close()
+        finally:
+            shutil.rmtree(self.folder, ignore_errors=True)       # this session's scratch, nothing else
+
+    def check(self, ok, what):
+        if not ok:
+            print("FAIL memo (%s): %s" % (self.lang, what))
+            self.failures.append(what)
+
+    # ---- windows and frames ----
+    def path(self, which):
+        return self.dump if which == "cal" else str(self.dump) + ".memo"
+
+    def frame(self, which="cal", timeout=5.0):
+        """The window's frame once the app has dumped a new one."""
+        time.sleep(0.15)                                       # let what the last step started land
+        path = self.path(which)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                surf = from_dump(path)
+            except (ValueError, OSError):
+                surf = None
+            if surf is not None and surf.serial != self.seen.get(path):
+                self.seen[path] = surf.serial
+                return surf
+            time.sleep(0.03)
+        raise RuntimeError("no new frame from the %s at %s" % (which, path))
+
+    def window(self, cls):
+        for hwnd in windows_of(self.app.desk, self.app.proc.pid):
+            if describe(hwnd)[0] == cls:
+                return hwnd
+        return None
+
+    def wait_pad(self, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            self.memo = self.window("Yukikaze.memo")
+            if self.memo:
+                return self.memo
+            time.sleep(0.03)
+        raise RuntimeError("the memo pad did not open")
+
+    def gone(self, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not self.window("Yukikaze.memo"):
+                self.memo = None
+                return
+            time.sleep(0.03)
+        raise RuntimeError("the memo pad did not close")
+
+    # ---- driving ----
+    def post(self, hwnd, steps, pause=0.12):
+        """Mouse steps at logical coordinates, as the Pad's scale has them on the window."""
+        post_steps(hwnd, steps, pause, scale=self.scale)
+
+    def open(self, month, day):
+        """Starts the calendar (it opens on "today") and opens the pad on `day` of `month`."""
+        self.cal = self.app.wait_windows(1)[0]
+        time.sleep(0.3)
+        self.go(month)
+        self.click_day(day)
+
+    def go(self, month):
+        """Walks the calendar to `month` with its buttons; -> its frame."""
+        self.post(self.cal, month_walk(calendar_buttons(self.variant), self.month, month))
+        self.month = month
+        return self.frame("cal")
+
+    def click_day(self, day, opens_pad=True):
+        """Clicks the calendar's cell of `day` (0 = an empty cell) in the month it shows; -> its frame."""
+        tools_path()
+        from golden_vectors import day_point
+        self.post(self.cal, [("click",) + day_point(self.variant, self.month[0], self.month[1], day)])
+        frame = self.frame("cal")
+        if opens_pad:
+            self.wait_pad()
+            time.sleep(0.15)
+            self.pad_frame = self.frame("memo")               # the last frame the opening made
+        return frame
+
+    def empty_cell(self):
+        """Clicks the empty cell before day 1 (the month must not start on a Sunday); -> the calendar's frame."""
+        tools_path()
+        from golden_vectors import day_point, GRID
+        x, y = day_point(self.variant, self.month[0], self.month[1], 1)
+        self.post(self.cal, [("click", x - 2 * GRID[self.variant][2], y)])
+        return self.frame("cal")
+
+    def hold(self, x, y):
+        """Presses the pad's left button at (x, y) and leaves it pressed; -> the pad's frame while it is."""
+        self.post(self.memo, [("down", x, y)], pause=0)
+        return self.frame("memo")
+
+    def release_off(self):
+        """Ends a held press off the button, so that nothing is clicked; -> the pad's frame."""
+        self.post(self.memo, [("move", 2, 2), ("up", 2, 2)], pause=0)
+        return self.frame("memo")
+
+    def exit_pad(self):
+        """Clicks the pad's EXIT and waits until the pad is gone; -> the calendar's frame."""
+        self.post(self.memo, [("click",) + centre(memo_layout(self.variant)[MEMO_EXIT])])
+        self.gone()
+        return self.frame("cal")
+
+    def command(self, ctl_id):
+        """Posts the calendar the WM_COMMAND of one of its tray menu items (the menu itself needs a
+        foreground window, which a private desktop has none of)."""
+        user32.PostMessageW(self.cal, WM_COMMAND, ctl_id, 0)
+
+    def edit(self):
+        return user32.FindWindowExW(self.memo, None, "Edit", None)
+
+    def send(self, hwnd, msg, wparam=0, lparam=0):
+        result = ctypes.c_size_t()
+        user32.SendMessageTimeoutW(hwnd, msg, wparam, lparam, 2, 3000, ctypes.byref(result))
+        return result.value
+
+    def edit_text(self):
+        hwnd = self.edit()
+        n = self.send(hwnd, WM_GETTEXTLENGTH)
+        buf = ctypes.create_unicode_buffer(n + 1)
+        self.send(hwnd, WM_GETTEXT, n + 1, ctypes.addressof(buf))
+        return buf.value
+
+    def edit_readonly(self):
+        """Whether the pad's edit takes no typing.  Read from its style: EM_ISREADONLY (0x00BF, absent from
+        the 2014 headers) answered 0 for a read-only edit on this system, and EM_SETREADONLY (0x00CF)
+        sets instead of asking."""
+        return user32.GetWindowLongW(self.edit(), -16) & ES_READONLY != 0
+
+    def edit_vscroll(self):
+        """Whether the pad's edit shows its scroll bar."""
+        return user32.GetWindowLongW(self.edit(), -16) & WS_VSCROLL != 0
+
+    def edit_lines(self):
+        """The number of (wrapped) lines the pad's edit holds."""
+        return self.send(self.edit(), EM_GETLINECOUNT)
+
+    def edit_scroll_end(self):
+        """Scrolls the pad's edit to its end; -> the index of its first visible line."""
+        self.send(self.edit(), EM_LINESCROLL, 0, 1000)
+        return self.send(self.edit(), EM_GETFIRSTVISIBLELINE)
+
+    def type(self, text):
+        """Replaces the edit's text as typing would: select all, then character by character (a line
+        break as the Enter key; nothing = the Backspace key over the selection)."""
+        edit = self.edit()
+        self.send(edit, EM_SETSEL, 0, -1)
+        for ch in (text or "\b"):
+            user32.PostMessageW(edit, WM_CHAR, 13 if ch == "\n" else ord(ch), 1)
+        want = text.replace("\n", "\r\n")
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if self.edit_text() == want:
+                return
+            time.sleep(0.05)
+        raise RuntimeError("the edit shows %r, not %r" % (self.edit_text(), want))
+
+    def wait_memo(self, year, month, want, timeout=6.0):
+        """Waits until the month's file on disk parses to `want` ({day: text}); -> whether it does."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            data = self.files().get("%04d%02d.txt" % (year, month))
+            if data is not None and memo_parse(data) == want:
+                return True
+            time.sleep(0.05)
+        return False
+
+    # ---- dialogs: the app's modal windows, driven like the pad ----
+    def children(self, hwnd):
+        """[(window, class, control id, title)] of everything under `hwnd`."""
+        out = []
+        user32.EnumChildWindows(hwnd, WNDENUMPROC(lambda h, _: (out.append(
+            (h, describe(h)[0], user32.GetWindowLongW(h, -12) & 0xFFFFFFFF, describe(h)[1])) or True)), 0)
+        return out
+
+    def dialog(self, title=None, timeout=8.0):
+        """Waits for one of the app's dialog boxes (class #32770), by its title when given; -> its window."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for hwnd in windows_of(self.app.desk, self.app.proc.pid):
+                if describe(hwnd)[0] == "#32770" and (title is None or describe(hwnd)[1] == title):
+                    return hwnd
+            time.sleep(0.05)
+        raise RuntimeError("no dialog%s appeared" % ("" if title is None else " titled %r" % title))
+
+    def no_dialog(self, timeout=5.0):
+        """Waits until the app has no dialog box left; -> whether it has none."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not any(describe(h)[0] == "#32770" for h in windows_of(self.app.desk, self.app.proc.pid)):
+                return True
+            time.sleep(0.05)
+        return False
+
+    def dialog_text(self, hwnd):
+        """What a dialog box says: its static controls' texts."""
+        return " ".join(title for _h, cls, _id, title in self.children(hwnd) if cls == "Static" and title)
+
+    def wait_child(self, hwnd, cls, ctl_id, timeout=6.0):
+        """Waits for a dialog's control (a dialog's children come up one after the other); -> its window."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            found = [h for h, c, cid, _t in self.children(hwnd) if c == cls and cid == ctl_id]
+            if found:
+                return found[0]
+            time.sleep(0.05)
+        raise RuntimeError("no %s with the id %d under %s" % (cls, ctl_id, hwnd))
+
+    def end_dialog(self, hwnd, ctl_id=1):
+        """Ends a dialog box as its button `ctl_id` (1 = OK) being clicked would."""
+        user32.PostMessageW(hwnd, WM_COMMAND, ctl_id, 0)
+
+    def answer(self, title, ctl_id=1):
+        """One of the app's message dialogs, already up: reads what it says and its buttons [(id, caption)],
+        ends it with the button `ctl_id` and waits until it has gone."""
+        hwnd = self.dialog(title)
+        said = self.dialog_text(hwnd)
+        buttons = [(cid, t) for _h, cls, cid, t in self.children(hwnd) if cls == "Button"]
+        self.end_dialog(hwnd, ctl_id)
+        if not self.no_dialog():
+            raise RuntimeError("the dialog titled %r did not go" % title)
+        return said, buttons
+
+
+def legacy_file(days):
+    """A memo file of the 2003 version as the recorded R/W vectors describe it (tests/golden: 13950 bytes
+    read and written whole, a memo at 450 * (day - 1), at most 440 bytes): 31 records of 450 Shift-JIS
+    bytes, each memo NUL-terminated in its day's record.  days: {day: text}."""
+    data = bytearray(31 * 450)
+    for day, text in days.items():
+        raw = text.replace("\r\n", "\n").replace("\n", "\r\n").encode("cp932")
+        assert len(raw) < 440, len(raw)
+        data[450 * (day - 1):450 * (day - 1) + len(raw)] = raw
+    return bytes(data)
+
+
+# (file name, bytes): what a folder of the 2003 version might hold - two real memo files, and two
+# .dat files that are not memo files and must be left alone
+LEGACY_FOLDER = (
+    ("200302.dat", lambda: legacy_file({15: "十五日", 20: "imported memo\r\n二行目"})),
+    ("199912.dat", lambda: legacy_file({3: "old memo"})),
+    ("notes.dat", lambda: b"not a memo file" * 40),
+    ("200313.dat", lambda: legacy_file({1: "month 13"})),
+)
+
+
+def strings(lang):
+    """{key: text} of one UI language's source file (src/i18n/strings_<lang>.txt)."""
+    out = {}
+    for line in (ROOT / "src" / "i18n" / ("strings_%s.txt" % lang)).read_text(encoding="utf-8").splitlines():
+        if line and not line.startswith("#") and " = " in line:
+            key, text = line.split(" = ", 1)
+            out[key] = text
+    return out
+
+
+def combo_items(pad, combo):
+    """The items of a combo box, read one by one."""
+    items = []
+    for i in range(pad.send(combo, CB_GETCOUNT)):
+        buf = ctypes.create_unicode_buffer(256)
+        pad.send(combo, CB_GETLBTEXT, i, ctypes.addressof(buf))
+        items.append(buf.value)
+    return items
+
+
+@register("memo_import")
+def case_memo_import(_):
+    """The tray menu's "Import memos from the 2003 version".
+
+    First the menu command itself, in the three languages: the Open dialog it brings up, with its title,
+    file types and buttons as the strings files have them.  (That dialog only acts for the foreground
+    window, which a private desktop has none of, so it cannot be driven to a pick here: that one step
+    is for a check on the real desktop.)
+
+    Then what follows a pick, in the real process, started with --show import=<folder>: every
+    <yyyy><mm>.dat in the folder is converted (a day that has a memo already is left alone, as are
+    files that are not memo files, and the old files themselves are never touched), the outcome is
+    reported, the pad shows an imported memo, the same folder again has nothing left, and a folder
+    that cannot be read is reported so.  Returns the number of failed checks (0 = pass)."""
+    failed = 0
+    for lang in ("ja", "zh", "en"):
+        text = strings(lang)
+        pad = Pad(1, (2026, 12, 9), extra=["--lang", lang], lang=lang)
+        try:
+            pad.cal = pad.app.wait_windows(1)[0]
+            time.sleep(0.3)
+            pad.command(40002)                                  # the menu item's id, as the menu sends it
+            opener = pad.dialog()
+            seen = describe(opener)[1]
+            types = pad.wait_child(opener, "ComboBox", 1136)    # "Files of type:"
+            names = combo_items(pad, types)
+            pad.check(seen == text["calendar.import_pick"], "the Open dialog's title is %r" % seen)
+            pad.check(names == ["%s (*.dat)" % text["calendar.import_memo_files"], "%s (*.*)" % text["calendar.import_all_files"]],
+                      "its file types are %r" % names)
+            buttons = {cid: t for _h, cls, cid, t in pad.children(opener) if cls == "Button"}
+            pad.check(1 in buttons and 2 in buttons, "it has Open and Cancel: %r" % buttons)
+        finally:
+            pad.close()                                         # the dialog will not go for a posted message
+        failed += len(pad.failures)
+        print("memo_import, the Open dialog (%s): %r; types %r; buttons %r" % (lang, seen, names, buttons))
+
+    # what follows a pick, in the real process (--show import=<folder>); the messages are the app's own
+    # dialogs, so their buttons are read in the UI language too
+    folder = OUT / "calendar" / ("legacy_%d" % (time.time_ns() & 0x7FFFFFFF))
+    folder.mkdir(parents=True, exist_ok=True)
+    before = {name: make() for name, make in LEGACY_FOLDER}
+    for name, data in before.items():
+        (folder / name).write_bytes(data)
+    shots = []
+    text = strings("en")
+    pad = Pad(1, (2026, 12, 9), memos={(2003, 2): {15: "existing memo"}},
+              extra=["--lang", "en", "--show", "import=" + str(folder)], lang="en")
+    try:
+        box = pad.dialog(text["calendar.import_title"])
+        time.sleep(0.15)
+        shots.append(("en, two memos imported", capture_printwindow(box, 0x00FFFFFF)))
+        said, buttons = pad.answer(text["calendar.import_title"])
+        pad.check(said == text["calendar.import_done"] % 2 and buttons == [(1, text["common.ok"])],
+                  "two memos imported, reported as %r with %r" % (said, buttons))
+        pad.check(memo_parse(pad.files()["200302.txt"]) == {15: "existing memo", 20: "imported memo\r\n二行目"},
+                  "the month's file: the imported memo beside the one that was there")
+        pad.check(memo_parse(pad.files()["199912.txt"]) == {3: "old memo"}, "the other month's file")
+        pad.check({name: (folder / name).read_bytes() for name in before} == before, "the old files were not touched")
+        pad.open((2003, 2), 20)
+        pad.check(pad.edit_text() == "imported memo\r\n二行目", "the pad shows the imported memo on its day")
+        pad.click_day(15)
+        pad.check(pad.edit_text() == "existing memo", "and the memo that was there on its")
+    finally:
+        pad.close()
+    # the same folder again: every session here starts with its own empty settings, so "nothing left"
+    # is what the first run left: the imported memos already in place
+    imported = {(2003, 2): {15: "existing memo", 20: "imported memo\r\n二行目"}, (1999, 12): {3: "old memo"}}
+    for lang, where, key in (("ja", folder, "calendar.import_none"), ("zh", folder / "nowhere", "calendar.import_failed"),
+                             ("en", folder, "calendar.import_none")):
+        text = strings(lang)
+        pad = Pad(1, (2026, 12, 9), memos=imported,
+                  extra=["--lang", lang, "--show", "import=" + str(where)], lang=lang)
+        try:
+            box = pad.dialog(text["calendar.import_title"])
+            time.sleep(0.15)
+            shots.append(("%s, %s" % (lang, key.rsplit(".", 1)[1]), capture_printwindow(box, 0x00FFFFFF)))
+            said, buttons = pad.answer(text["calendar.import_title"])
+            pad.check(said == text[key] and buttons == [(1, text["common.ok"])], "reported as %r with %r" % (said, buttons))
+        finally:
+            pad.close()
+        failed += len(pad.failures)
+    shutil.rmtree(folder, ignore_errors=True)
+    print("memo_import: %d failed check(s)" % failed)
+    if shots:
+        sheet([("[import %s] " % "en" + c, s) for c, s in shots[:1]] + [("[message, %s] " % "" + c, s) for c, s in shots[1:]],
+              OUT / "memo_import.png", columns=3, cell=(560, 190),
+              title="Import memos: the calendar's own message dialogs, en / ja / zh (PrintWindow)")
+    return failed
+
+@register("memo_exact")
+def case_memo_exact(_):
+    """Pixel-for-pixel: the pad's composed frame (its --dump) against the original's recorded WM_PAINT
+    plan for the dates of the golden vectors, with SAVE / EXIT unpressed and pressed (the original's
+    WM_DRAWITEM plans at the places it made the buttons), for both calendars.  The pad is opened by
+    posted clicks on the calendar's real day cell, its buttons pressed by posted mouse messages.
+    Needs the originals + unicorn.  Returns the number of differing pixels (0 = pass)."""
+    try:
+        import unicorn  # noqa: F401
+    except ImportError:
+        print("SKIP memo_exact: unicorn not available")
+        return 0
+    if not (ROOT / "extracted" / "YUKIKAZE" / "CALENDAR" / "CALENDAR1.EXE").exists():
+        print("SKIP memo_exact: originals not available")
+        return 0
+    bad_total = frames = 0
+    plans = memo_plans()                                     # recorded from calendar1; both originals share them
+    for variant in (1, 2):
+        for _recorded_variant, date, plan in plans:
+            pad = Pad(variant, date)
+            try:
+                pad.open(date[:2], date[2])
+                got = [("as opened", pad.pad_frame, ())]
+                layout = memo_layout(variant)
+                for ctl_id in (MEMO_SAVE, MEMO_EXIT):
+                    got.append(("%s pressed" % MEMO_NAME[ctl_id], pad.hold(*centre(layout[ctl_id])), (ctl_id,)))
+                    got.append(("%s released off the button" % MEMO_NAME[ctl_id], pad.release_off(), ()))
+            finally:
+                pad.close()
+            w, h, plain_rows = memo_reference(variant, plan)
+            for what, surf, pressed in got:
+                rows, control = plain_rows, 0
+                if pressed:
+                    rows = memo_reference(variant, plan, pressed)[2]
+                    # the instrument: a pressed button must change the frame, or the comparison proves nothing
+                    control = sum(1 for y in range(h) for x in range(w) if rows[y][x] != plain_rows[y][x])
+                name = "calendar%d pad %04d-%02d-%02d %s" % ((variant,) + date + (what,))
+                bad_total += compare_frame(surf, w, h, rows, name)
+                frames += 1
+                if pressed:
+                    raw = surf.bgra()
+                    changed = sum(1 for y in range(h) for x in range(w)
+                                  if raw[(y * w + x) * 4:(y * w + x) * 4 + 4] == bytes(rows[y][x])
+                                  and rows[y][x] != plain_rows[y][x])
+                    if not control or not changed:
+                        print("FAIL %s: the pressed frame is not told from the unpressed one (original %d px, app %d px)"
+                              % (name, control, changed))
+                        bad_total += 1
+    print("memo_exact: %d frames compared pixel by pixel (both buttons pressed and released in each), "
+          "%d differing pixels" % (frames, bad_total))
+    return bad_total
+
+
+GARBAGE = b"this is not a memo file\n:5\nno tab here\n"
+
+
+@register("memo_flow")
+def case_memo_flow(_):
+    """The pad through its real controls - day cells, the edit, EXIT - by posted messages, in the three
+    UI languages: a memo the harness wrote is loaded, one that is typed is saved when the day is switched
+    and by the autosave, an emptied one is removed, an empty cell empties the selection and leaves the
+    pad, EXIT closes the pad and empties the selection, an unreadable month is shown read-only and never
+    written over.  Returns the number of failed checks (0 = pass)."""
+    kept, typed = "日本語のメモ\r\n二行目 😀", "新しいメモ\nsecond line"
+    typed_crlf = typed.replace("\n", "\r\n")
+    plain = calendar_session(1, (2026, 12, 9)).bgra()         # the month with nothing selected, today framed
+    failed = 0
+    for lang in ("ja", "zh", "en"):
+        pad = Pad(1, (2026, 12, 9), memos={(2026, 12): {3: kept, 9: "English memo"}}, extra=["--lang", lang], lang=lang)
+        try:
+            pad.put_file(2026, 11, GARBAGE)
+            pad.open((2026, 12), 3)
+            pad.check(pad.edit_text() == kept and not pad.edit_readonly(), "the memo the harness wrote is loaded")
+            pad.type(typed)
+            pad.click_day(9)
+            pad.check(pad.edit_text() == "English memo", "the pad follows the clicked day")
+            pad.check(memo_parse(pad.files()["202612.txt"]) == {3: typed_crlf, 9: "English memo"},
+                      "switching the day saved what was typed")
+            pad.type("x")
+            pad.check(pad.wait_memo(2026, 12, {3: typed_crlf, 9: "x"}), "the autosave wrote without a switch")
+            pad.type("")
+            pad.click_day(15)
+            pad.check(memo_parse(pad.files()["202612.txt"]) == {3: typed_crlf}, "an emptied memo is removed")
+            pad.check(pad.empty_cell().bgra() == plain, "an empty cell emptied the selection")
+            pad.check(pad.window("Yukikaze.memo") == pad.memo and pad.edit_text() == "", "and left the pad as it was")
+            pad.click_day(3)
+            pad.check(pad.edit_text() == typed_crlf, "the pad shows the clicked day's saved memo")
+            pad.check(pad.exit_pad().bgra() == plain, "EXIT closed the pad and emptied the selection")
+            pad.click_day(3)
+            pad.check(pad.edit_text() == typed_crlf, "the pad reopened with the saved memo")
+            pad.go((2026, 11))
+            pad.click_day(5)
+            shown = pad.edit_text()
+            pad.check(pad.edit_readonly() and "2026-11" in shown, "an unreadable month is shown read-only: %r" % shown)
+            edit = pad.edit()
+            for ch in "typed anyway":
+                user32.PostMessageW(edit, WM_CHAR, ord(ch), 1)
+            time.sleep(0.4)
+            pad.click_day(6)
+            pad.check(pad.edit_text() == shown and pad.files()["202611.txt"] == GARBAGE, "the unreadable file was not written over")
+            pad.go((2026, 12))
+            pad.click_day(3)
+            pad.check(pad.edit_text() == typed_crlf and not pad.edit_readonly(), "back in a readable month the pad writes again")
+            # The scroll bar is there only while the memo needs it: a memo that fits has none, and it
+            # appears with the first line that does not fit.
+            pad.check(not pad.edit_vscroll(), "a memo that fits has no scroll bar")
+            first_bar = None
+            for count in range(1, 40):
+                pad.type("\n".join(["x"] * count))
+                if pad.edit_vscroll():
+                    first_bar = count
+                    break
+            pad.check(first_bar is not None and pad.edit_lines() == first_bar,
+                      "the scroll bar came with the memo outgrowing the pad (%s lines)" % first_bar)
+            pad.check(pad.edit_scroll_end() > 0, "with the bar the end of a long memo can be scrolled to")
+            pad.type("x")
+            pad.check(not pad.edit_vscroll() and pad.send(pad.edit(), EM_GETFIRSTVISIBLELINE) == 0,
+                      "and the bar goes when the memo fits again")
+        finally:
+            pad.close()
+        failed += len(pad.failures)
+        print("memo_flow %s: %d failed check(s); the pad shows %s lines before it needs the scroll bar" % (
+            lang, len(pad.failures), first_bar - 1 if first_bar else "?"))
+    return failed
+
+MEMO_TEXT = {
+    "ja": "今日のメモ。\n・雪風のカレンダーを確認する\n・返事を書く",
+    "zh": "今天的备忘。\n· 检查雪风的日历\n· 写回信",
+    "en": "A memo for today.\n- check the Yukikaze calendar\n- write back",
+}
+LONG_MEMO = "\n".join("%02d 行目: 長いメモは行で折り返され、スクロールバーで読めます。" % i for i in range(1, 21))
+
+
+@register("memo_shots")
+def case_memo_shots(_):
+    """The pad as the system renders it (PrintWindow) beside its calendar, with memos on it: both
+    calendars in ja / zh / en; then a long memo with the scroll bar, scale 1.5 and an unreadable month,
+    with the text magnified."""
+    items = []
+    for variant in (1, 2):
+        for lang in ("ja", "zh", "en"):
+            pad = Pad(variant, (2026, 12, 9), memos={(2026, 12): {9: MEMO_TEXT[lang]}}, extra=["--lang", lang])
+            try:
+                pad.open((2026, 12), 9)
+                items.append(("CALENDAR%d + memo pad, %s" % (variant, lang), pad_pair_shot(pad)))
+            finally:
+                pad.close()
+    sheet(items, OUT / "memo_shots.png", columns=3, cell=(470, 350), title="The memo pad beside its calendar, ja / zh / en (x = calendar1, x = calendar2)")
+
+    items = []
+    pad = Pad(1, (2026, 12, 9), memos={(2026, 12): {9: LONG_MEMO}}, extra=["--lang", "ja"])
+    try:
+        pad.open((2026, 12), 9)
+        items.append(("CALENDAR1, a long memo (ja)", pad_pair_shot(pad)))
+    finally:
+        pad.close()
+    pad = Pad(1, (2026, 12, 9), memos={(2026, 12): {9: MEMO_TEXT["zh"]}}, scale="1.5", extra=["--lang", "zh"])
+    try:
+        pad.open((2026, 12), 9)
+        items.append(("CALENDAR1 scale 1.5 (zh)", pad_pair_shot(pad)))
+    finally:
+        pad.close()
+    pad = Pad(2, (2026, 12, 9), extra=["--lang", "en"])
+    try:
+        pad.put_file(2026, 11, GARBAGE)
+        pad.open((2026, 11), 5)
+        items.append(("CALENDAR2, an unreadable month (en)", pad_pair_shot(pad)))
+    finally:
+        pad.close()
+    sheet(items, OUT / "memo_shots_detail.png", columns=3, cell=(720, 540),
+          title="CALENDAR: long memo with the scroll bar, scale 1.5, unreadable month")
+
+    items = []
+    for lang in ("ja", "zh", "en"):
+        pad = Pad(1, (2026, 12, 9), memos={(2026, 12): {9: MEMO_TEXT[lang]}}, extra=["--lang", lang])
+        try:
+            pad.open((2026, 12), 9)
+            pad_pair_shot(pad)
+            items.append(("pad text, %s (x3)" % lang, zoom(pad.pad_surf, 24, 36, 178, 250, 3)))
+        finally:
+            pad.close()
+    sheet(items, OUT / "memo_shots_text.png", columns=3, cell=(560, 780), title="The pad's text as rendered, x3: ja / zh / en")
 
 
 def main():
