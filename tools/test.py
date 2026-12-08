@@ -1,0 +1,98 @@
+"""Console tests of the rebuild.  No window is opened here (visual checks live in tests/harness/);
+what runs is compared against vectors recorded from the ORIGINAL binaries.
+
+    python -I -X utf8 tools/test.py             everything
+    python -I -X utf8 tools/test.py golden      one group
+
+Exit code = number of failed tests.  Tests whose inputs are absent are reported as SKIP, not PASS.
+"""
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build
+
+OUT = ROOT / "build" / "tests"
+
+
+def toolchain_env():
+    bin_dir, inc_dir, _ = build.toolchain()
+    env = dict(os.environ)
+    env["PATH"] = bin_dir.replace("/", "\\") + ";" + env.get("PATH", "")
+    return bin_dir, inc_dir, env
+
+
+def run(cmd, env=None):
+    proc = subprocess.run(cmd, cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    return proc.returncode, proc.stdout.decode("utf-8", "replace").strip()
+
+
+def console_exe(bin_dir, env, name, sources, libs=()):
+    """Builds a console test executable from the listed project sources; returns its path or (rc, out)."""
+    OUT.mkdir(parents=True, exist_ok=True)
+    exe = OUT / (name + ".exe")
+    newest = max((ROOT / s).stat().st_mtime for s in sources)
+    if exe.exists() and exe.stat().st_mtime >= newest:
+        return exe
+    cmd = [bin_dir + "/g++.exe", "-O2", "-o", str(exe)] + build.CXXFLAGS + ["-I", str(ROOT / "src")] + \
+          [str(ROOT / s) for s in sources] + list(libs)
+    rc, out = run(cmd, env)
+    return exe if rc == 0 else (rc, out)
+
+
+# ------------------------------------------------------------------ tests
+def originals_available():
+    return (ROOT / "extracted" / "YUKIKAZE" / "CLOCK" / "ANALOG0.EXE").exists()
+
+
+def unicorn_available():
+    try:
+        import unicorn  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def test_emu_selftest():
+    """Positive control of the emulator oracle: real x86/x87 code, the EXE's own __ftol, the needle
+    geometry at a few times.  Proves the recorder is trustworthy before its vectors are used."""
+    if not originals_available() or not unicorn_available():
+        return "SKIP", "originals or unicorn not available"
+    rc, out = run([sys.executable, "-I", "-X", "utf8", str(ROOT / "tests" / "emu_selftest.py")])
+    return ("PASS" if rc == 0 else "FAIL"), out
+
+
+def test_golden_analog():
+    bin_dir, inc_dir, env = toolchain_env()
+    built = console_exe(bin_dir, env, "analog_golden_runner",
+                        ["tests/analog_golden_runner.cpp", "src/accessories/analog_hands.cpp"])
+    if isinstance(built, tuple):
+        return "FAIL", built[1]
+    rc, out = run([str(built), str(ROOT / "tests" / "golden" / "analog_hands.txt")], env)
+    return ("PASS" if rc == 0 else "FAIL"), out
+
+
+TESTS = [("emu.selftest", test_emu_selftest), ("golden.analog_hands", test_golden_analog)]
+
+
+def main():
+    wanted = sys.argv[1:]
+    failed = skipped = 0
+    for name, fn in TESTS:
+        if wanted and not any(name.startswith(w) for w in wanted):
+            continue
+        status, out = fn()
+        print("%-4s %s" % (status, name))
+        for line in out.splitlines()[-6:]:
+            print("       " + line)
+        failed += status == "FAIL"
+        skipped += status == "SKIP"
+    print("tests: %d failed, %d skipped" % (failed, skipped))
+    return failed
+
+
+if __name__ == "__main__":
+    sys.exit(main())
