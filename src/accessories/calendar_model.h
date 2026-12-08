@@ -57,17 +57,24 @@ enum { kRopSrcCopy = 0x00CC0020, kRopSrcAnd = 0x008800C6, kRopSrcPaint = 0x00EE0
 
 struct Blit { int x, y, w, h, bmp, sx, sy; unsigned rop; };
 enum { kMaxFrameBlits = 3 + kCells + 3, kMaxMemoBlits = 7 };
+// The digit sheet's rows: 0 weekday, 1 Saturday, 2 Sunday (and holidays), and the same three again
+// for the selected day (black / light blue / light red on a white tile).
+enum { kSelectedRow = 3 };
 // The month window, in logical (100 %) pixels: plate, plaques, every day number, and - exactly as the
-// original draws it - today's number, the frame's mask and picture, and the number once more on top.
+// original draws it - today's number, the frame's mask and picture, and the number once more on top;
+// the selected day (sy, sm, sd) shows the highlighted number instead.  "Today" of 1900-1-1 marks nothing.
 // `month.year` must be in kFirstYear..kLastYear, which is what Step keeps it at.
-int BuildFrame(const Layout& layout, const Month& month, int today_year, int today_month, int today_day, Blit* out);
+int BuildFrame(const Layout& layout, const Month& month, int today_year, int today_month, int today_day,
+               int sel_year, int sel_month, int sel_day, Blit* out);
 // The memo window's paper and its printed date; -> number of blits.
 int BuildMemoFrame(int year, int month, int day, Blit* out);
 
 int ButtonAt(const Layout& layout, int x, int y);                         // button id, or 0
-// Day of the cell under (x, y) if that cell exists in the month, else 0.  The originals' click
-// rectangle is wider than their grid: a strip right of the last column and their last row fall
-// into cells 42..48, past the 42-cell array, where they "selected" whatever byte lay there.
+// Inside the rectangle of the 42 cells.  The originals' click rectangle was wider: a strip right of
+// the last column and one row below the grid fell into cells 42..48, past their 42-cell array, where
+// they "selected" whatever byte lay there; those pixels are not part of the grid here.
+bool InGrid(const Layout& layout, int x, int y);
+// Day of the cell under (x, y): 0 outside the grid and in a cell that is empty in this month.
 int DayAt(const Layout& layout, const Month& month, int x, int y);
 
 }  // namespace calendar

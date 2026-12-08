@@ -106,7 +106,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     char line[kMaxLine];
-    int grids = 0, law = 0, navs = 0, frames = 0, memos = 0, click_runs = 0, click_misses = 0, known = 0;
+    int grids = 0, law = 0, navs = 0, frames = 0, selections = 0, memos = 0, click_runs = 0, click_misses = 0, known = 0;
     Run* runs = static_cast<Run*>(malloc(sizeof(Run) * 60000));
     int run_count = 0, run_variant = 0, run_sy = 0, run_sm = 0;
     bool have_runs = false;
@@ -183,19 +183,20 @@ int main(int argc, char** argv) {
                 bad++;
             }
             navs++;
-        } else if (line[0] == 'P') {
-            int v, y, m, ty, tm, td;
-            int used = 0;
-            if (sscanf(line, "%*c %d %d %d %d %d %d%n", &v, &y, &m, &ty, &tm, &td, &used) != 6) {
-                report("malformed P line");
+        } else if (line[0] == 'P' || line[0] == 'S') {
+            int v, y, m, ty, tm, td, sy = 1900, sm = 1, sd = 1, used = 0, more = 0;
+            if (sscanf(line, "%*c %d %d %d %d %d %d%n", &v, &y, &m, &ty, &tm, &td, &used) != 6
+                    || (line[0] == 'S' && (sscanf(line + used, "%d %d %d%n", &sy, &sm, &sd, &more) != 3))) {
+                report("malformed paint line");
                 bad++;
                 continue;
             }
+            used += more;
             Month month;
             Build(&month, y, m);
             const Layout& l = LayoutOf(v);
             Blit want[kMaxFrameBlits];
-            const int count = BuildFrame(l, month, ty, tm, td, want);
+            const int count = BuildFrame(l, month, ty, tm, td, sy, sm, sd, want);
             const char* p = line + used;
             int i = 0, ok = 1;
             while (*p == ' ') {
@@ -214,8 +215,8 @@ int main(int argc, char** argv) {
                         || want[i].rop != static_cast<unsigned>(f2[7])) {
                     ok = 0;
                     if (bad < 40)
-                        printf("MISMATCH P variant %d %d-%02d blit %d: built %d,%d,%d,%d,%d,%d,%d,%x recorded %d,%d,%d,%d,%d,%d,%d,%x\n",
-                               v, y, m, i, i < count ? want[i].x : -9, i < count ? want[i].y : -9, i < count ? want[i].w : -9,
+                        printf("MISMATCH %c variant %d %d-%02d blit %d: built %d,%d,%d,%d,%d,%d,%d,%x recorded %d,%d,%d,%d,%d,%d,%d,%x\n",
+                               line[0], v, y, m, i, i < count ? want[i].x : -9, i < count ? want[i].y : -9, i < count ? want[i].w : -9,
                                i < count ? want[i].h : -9, i < count ? want[i].bmp : -9, i < count ? want[i].sx : -9,
                                i < count ? want[i].sy : -9, i < count ? (unsigned)want[i].rop : 0,
                                f2[0], f2[1], f2[2], f2[3], f2[4], f2[5], f2[6], f2[7]);
@@ -229,7 +230,10 @@ int main(int argc, char** argv) {
                 ok = 0;
             if (!ok)
                 bad++;
-            frames++;
+            if (line[0] == 'P')
+                frames++;
+            else
+                selections++;
         } else if (line[0] == 'M') {
             int v, y, m, d, used = 0;
             if (sscanf(line, "%*c %d %d %d %d%n", &v, &y, &m, &d, &used) != 4) {
@@ -353,8 +357,8 @@ int main(int argc, char** argv) {
         bad++;
     }
 
-    printf("calendar golden vectors: %d original months, %d law months, %d navigations, %d paint plans, %d memo plans, "
-           "%d click runs, %d official holidays, %d known original misses, %d mismatch(es)\n",
-           grids, law, navs, frames, memos, click_runs, holidays, known, bad);
+    printf("calendar golden vectors: %d original months, %d law months, %d navigations, %d paint plans, %d selection plans, "
+           "%d memo plans, %d click runs, %d official holidays, %d known original misses, %d mismatch(es)\n",
+           grids, law, navs, frames, selections, memos, click_runs, holidays, known, bad);
     return bad;
 }

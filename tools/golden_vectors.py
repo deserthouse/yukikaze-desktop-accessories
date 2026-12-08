@@ -246,11 +246,30 @@ CLICK_MONTHS = ((2003, 2), (2000, 10), (2000, 7), (2001, 2), (2002, 9))
 PLAN_FRAMES = (((2003, 2), (2003, 2, 23)), ((2000, 10), (2000, 10, 1)), ((2001, 12), (2001, 12, 31)),
                ((2008, 5), (2008, 5, 6)), ((2009, 9), (2009, 9, 23)), ((2010, 12), (1900, 1, 1)),
                ((2000, 1), (2000, 1, 1)), ((2005, 7), (2005, 7, 18)))
+# (month, today, selected day) whose paint plan is recorded with that day selected: a weekday, a Saturday,
+# a Sunday, today itself, a holiday (1 Jan 2000), and a selection left over from the month shown before
+SELECT_FRAMES = (((2003, 2), (2003, 2, 23), (2003, 2, 5)), ((2003, 2), (2003, 2, 23), (2003, 2, 8)),
+                 ((2003, 2), (2003, 2, 23), (2003, 2, 9)), ((2003, 2), (2003, 2, 23), (2003, 2, 23)),
+                 ((2003, 2), (2003, 2, 5), (2003, 2, 5)), ((2003, 2), (2003, 2, 8), (2003, 2, 8)),
+                 ((2000, 1), (1900, 1, 1), (2000, 1, 1)), ((2000, 1), (1900, 1, 1), (2000, 1, 2)),
+                 ((2000, 1), (1900, 1, 1), (2000, 1, 3)), ((2000, 2), (1900, 1, 1), (2000, 1, 31)))
+GRID = {1: (20, 58, 24, 23), 2: (14, 47, 19, 17)}    # day grid origin and cell pitch, logical pixels
 NAVIGATIONS = (((2003, 2), [1004] * 3 + [1001] * 2 + [1003] + [1002] * 3 + [1001, 1002] + [1003] * 3),
                ((2000, 1), [1003, 1001, 1004, 1002]), ((2010, 12), [1004, 1002, 1003, 1001]),
                ((2000, 6), [1001] * 3 + [1002] * 3), ((2010, 1), [1002, 1002] * 2 + [1001] * 3),
                ((2005, 12), [1004, 1001, 1003, 1002, 1004, 1001]), ((2000, 2), [1003, 1003, 1002, 1001]),
                ((2005, 1), [1003, 1003, 1002, 1002, 1003, 1004, 1003, 1001, 1004]))   # back across New Year
+
+
+def blit_text(plan):
+    return " ".join("%d,%d,%d,%d,%d,%d,%d,%x" % (b.x, b.y, b.w, b.h, b.bmp, b.sx, b.sy, b.rop) for b in plan)
+
+
+def day_point(variant, y, m, d):
+    """A client point inside the cell of day `d` of month (y, m) in that variant."""
+    gx, gy, pitch_x, pitch_y = GRID[variant]
+    cell = cm.weekday(y, m, 1) + d - 1
+    return gx + pitch_x * (cell % 7) + 2, gy + pitch_y * (cell // 7) + 2
 
 
 def calendar_grids():
@@ -295,8 +314,18 @@ def calendar_grids():
             o.set_today(*today)
             plan = [b for b in o.paint() if b.bmp is not None]          # without the final present
             assert not o.gdi.out_of_bounds and not o.gdi.odd, (v, y, m, o.gdi.out_of_bounds, o.gdi.odd)
-            blits = " ".join("%d,%d,%d,%d,%d,%d,%d,%x" % (b.x, b.y, b.w, b.h, b.bmp, b.sx, b.sy, b.rop) for b in plan)
-            lines.append("P %d %d %d %d %d %d %s" % ((v, y, m) + today + (blits,)))
+            lines.append("P %d %d %d %d %d %d %s" % ((v, y, m) + today + (blit_text(plan),)))
+        for (y, m), today, sel in SELECT_FRAMES:
+            assert o.show(y, m)
+            o.set_today(*today)
+            if sel[:2] != (y, m):                                        # selected in the month shown before
+                assert o.show(sel[0], sel[1])
+            assert o.click(*day_point(v, sel[0], sel[1], sel[2])) == sel
+            assert o.show(y, m)
+            assert o.selected() == sel, (v, sel, o.selected())
+            plan = [b for b in o.paint() if b.bmp is not None]
+            assert not o.gdi.out_of_bounds and not o.gdi.odd, (v, y, m, o.gdi.out_of_bounds, o.gdi.odd)
+            lines.append("S %d %d %d %d %d %d %d %d %d %s" % ((v, y, m) + today + sel + (blit_text(plan),)))
         memo_plans = []
         o.memo_create()                                                   # loads its bitmaps and creates its controls
         for sel in ((2001, 12, 29), (2000, 1, 1), (2010, 9, 3), (2005, 10, 20)):
@@ -304,8 +333,7 @@ def calendar_grids():
             o.e.set_u32(o.G_SEL_M, sel[1])
             o.e.set_u32(o.G_SEL_D, sel[2])
             plan = o.memo_paint()
-            blits = " ".join("%d,%d,%d,%d,%d,%d,%d,%x" % (b.x, b.y, b.w, b.h, b.bmp, b.sx, b.sy, b.rop) for b in plan)
-            memo_plans.append((sel, blits))
+            memo_plans.append((sel, blit_text(plan)))
         if v == 1:
             memo_v1 = memo_plans
             lines += ["M 1 %d %d %d %s" % (sel + (blits,)) for sel, blits in memo_plans]
@@ -338,6 +366,8 @@ def write_calendar():
         "                         (1001 / 1002 = previous / next year, 1003 / 1004 = previous / next month)",
         "P v y m ty tm td blits   WM_PAINT plan with that month shown and \"today\" at ty-tm-td (1900-1-1 =",
         "                         none); blit = x,y,w,h,bmp,sx,sy,rop, in the original's order",
+        "S v y m ty tm td sy sm sd blits   the same with day sy-sm-sd selected (the original draws it from the",
+        "                         digit sheet's rows 3..5: black / light blue / light red on white)",
         "M v y m d blits          the memo window's WM_PAINT plan for the selected date (both variants share it)",
         "C v y x0 x1 sy sm sd     a click at client row y, x in [x0, x1], leaves (sy, sm, sd) selected;",
         "                         day 0 = an empty cell; values outside 1..31 are the original reading past",

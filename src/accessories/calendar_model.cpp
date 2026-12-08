@@ -253,11 +253,12 @@ const Layout& LayoutOf(int variant) {
     return kLayouts[variant == 2 ? 1 : 0];
 }
 
-int BuildFrame(const Layout& l, const Month& m, int today_year, int today_month, int today_day, Blit* out) {
+int BuildFrame(const Layout& l, const Month& m, int today_year, int today_month, int today_day,
+               int sel_year, int sel_month, int sel_day, Blit* out) {
     int n = 0;
     out[n++] = MakeBlit(0, 0, l.plate_w, l.plate_h, kPlate, 0, 0, kRopSrcCopy);
     out[n++] = MakeBlit(l.year_plaque.x, l.year_plaque.y, l.year_plaque.w, l.year_plaque.h, kYearStrip, 0,
-                         l.year_pitch * (m.year - 2000), kRopSrcCopy);
+                        l.year_pitch * (m.year - 2000), kRopSrcCopy);
     out[n++] = MakeBlit(l.month_plaque.x, l.month_plaque.y, l.month_plaque.w, l.month_plaque.h, kPlaqueSheet,
                         l.month_sx, l.month_pitch * (m.month - 1), kRopSrcCopy);
     for (int i = 0; i < kCells; i++) {
@@ -265,14 +266,17 @@ int BuildFrame(const Layout& l, const Month& m, int today_year, int today_month,
         if (!d)
             continue;
         const int x = l.grid_x + l.pitch_x * (i % 7), y = l.grid_y + l.pitch_y * (i / 7);
-        const int row = l.digit_pitch_y * (m.type[i] == kHoliday ? kSunday : m.type[i]);
+        const int style = m.type[i] == kHoliday ? kSunday : m.type[i];
         const int number = l.digit_pitch_x * (d - 1);
-        out[n++] = MakeBlit(x, y, l.cell_w, l.cell_h, kDigitSheet, number, row, kRopSrcCopy);
         if (m.year == today_year && m.month == today_month && d == today_day) {
+            out[n++] = MakeBlit(x, y, l.cell_w, l.cell_h, kDigitSheet, number, l.digit_pitch_y * style, kRopSrcCopy);
             out[n++] = MakeBlit(x - 1, y - 1, l.today_w, l.today_h, kPlaqueSheet, 0, l.today_mask_y, kRopSrcAnd);
             out[n++] = MakeBlit(x - 1, y - 1, l.today_w, l.today_h, kPlaqueSheet, 0, l.today_glyph_y, kRopSrcPaint);
-            out[n++] = MakeBlit(x, y, l.cell_w, l.cell_h, kDigitSheet, number, row, kRopSrcCopy);
         }
+        // the selected day takes its number from the highlighted rows of the sheet instead
+        const bool selected = m.year == sel_year && m.month == sel_month && d == sel_day;
+        out[n++] = MakeBlit(x, y, l.cell_w, l.cell_h, kDigitSheet, number,
+                            l.digit_pitch_y * (style + (selected ? kSelectedRow : 0)), kRopSrcCopy);
     }
     return n;
 }
@@ -301,12 +305,14 @@ int ButtonAt(const Layout& l, int x, int y) {
     return 0;
 }
 
+bool InGrid(const Layout& l, int x, int y) {
+    return x >= l.grid_x && x < l.grid_x + 7 * l.pitch_x && y >= l.grid_y && y < l.grid_y + 6 * l.pitch_y;
+}
+
 int DayAt(const Layout& l, const Month& m, int x, int y) {
-    // The originals' click rectangle is wider than their grid: a strip right of the last column and
-    // their last row fall into cells 42..48, past the 42-cell array.  Only a cell that exists counts.
-    const int col = (x - l.grid_x) / l.pitch_x, row = (y - l.grid_y) / l.pitch_y;
-    if (x < l.grid_x || col >= 7 || y < l.grid_y || row >= 6)
+    if (!InGrid(l, x, y))
         return 0;
+    const int col = (x - l.grid_x) / l.pitch_x, row = (y - l.grid_y) / l.pitch_y;
     return m.day[7 * row + col];
 }
 

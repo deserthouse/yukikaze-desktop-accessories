@@ -118,16 +118,21 @@ TESTS = [("emu.selftest", test_emu_selftest), ("golden.analog_hands", test_golde
 
 def main():
     wanted = sys.argv[1:]
-    failed = skipped = 0
+    failed = skipped = ran = 0
     for name, fn in TESTS:
         if wanted and not any(name.startswith(w) for w in wanted):
             continue
+        ran += 1
         status, out = fn()
         print("%-4s %s" % (status, name))
         for line in out.splitlines()[-6:]:
             print("       " + line)
         failed += status == "FAIL"
         skipped += status == "SKIP"
+    if not ran:
+        # a filter that selects nothing must not read as success
+        print("no test matches %s (tests: %s)" % (" ".join(wanted), ", ".join(name for name, _ in TESTS)))
+        return 1
     print("tests: %d failed, %d skipped" % (failed, skipped))
     return failed
 
