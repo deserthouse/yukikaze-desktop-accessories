@@ -98,8 +98,22 @@ def test_i18n_detect():
     return ("PASS" if rc == 0 else "FAIL"), out
 
 
+def test_golden_calendar():
+    """The month model against the vectors recorded from CALENDAR1-2 (grids, button navigation, paint
+    plans, click mapping) and against the Cabinet Office's own holiday list."""
+    bin_dir, inc_dir, env = toolchain_env()
+    built = console_exe(bin_dir, env, "calendar_golden_runner",
+                        ["tests/calendar_golden_runner.cpp", "src/accessories/calendar_model.cpp"])
+    if isinstance(built, tuple):
+        return "FAIL", built[1]
+    rc, out = run([str(built), str(ROOT / "tests" / "golden" / "calendar_grids.txt"),
+                   str(ROOT / "tests" / "golden" / "jp_holidays_official.txt")], env)
+    return ("PASS" if rc == 0 else "FAIL"), out
+
+
 TESTS = [("emu.selftest", test_emu_selftest), ("golden.analog_hands", test_golden_analog),
-         ("golden.digital_frames", test_golden_digital), ("i18n.detect", test_i18n_detect)]
+         ("golden.digital_frames", test_golden_digital), ("golden.calendar", test_golden_calendar),
+         ("i18n.detect", test_i18n_detect)]
 
 
 def main():
