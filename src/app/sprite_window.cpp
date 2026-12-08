@@ -103,8 +103,23 @@ LRESULT SpriteWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         if (buf_.empty())
             return HTNOWHERE;
         if (p.x >= 0 && p.y >= 0 && p.x < buf_.width() && p.y < buf_.height() && buf_.opaque(p.x, p.y))
-            return HTCAPTION;
+            return OnHitTest(ToLogical(p));
         return HTTRANSPARENT;
+    }
+    case WM_CONTEXTMENU: {                  // right click on a pixel an accessory answers HTCLIENT for
+        POINT p;
+        if (lp == static_cast<LPARAM>(-1)) {            // keyboard (Shift+F10 / menu key): the window's centre
+            RECT rc;
+            GetClientRect(hwnd_, &rc);
+            p.x = (rc.left + rc.right) / 2;
+            p.y = (rc.top + rc.bottom) / 2;
+            ClientToScreen(hwnd_, &p);
+        } else {
+            p.x = GET_X_LPARAM(lp);
+            p.y = GET_Y_LPARAM(lp);
+        }
+        OnRightClick(p);
+        return 0;
     }
     case WM_NCRBUTTONUP: {
         POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
@@ -199,6 +214,13 @@ LRESULT SpriteWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
     if (OnMessage(msg, wp, lp, &result))
         return result;
     return DefWindowProcW(hwnd_, msg, wp, lp);
+}
+
+POINT SpriteWindow::ToLogical(POINT p) {
+    const Scale& s = app::scale();
+    POINT r = { static_cast<int>(static_cast<int64_t>(p.x) * s.den / s.num),
+                static_cast<int>(static_cast<int64_t>(p.y) * s.den / s.num) };
+    return r;
 }
 
 void SpriteWindow::Resize(int logical_w, int logical_h) {
@@ -326,6 +348,11 @@ POINT SpriteWindow::BottomRightOfWorkArea(int width, int height) const {
         work.bottom = GetSystemMetrics(SM_CYSCREEN);
     }
     POINT p = { work.right - width, work.bottom - height };
+    return p;
+}
+
+POINT SpriteWindow::CenterOfScreen(int width, int height) const {
+    POINT p = { (GetSystemMetrics(SM_CXSCREEN) - width) / 2, (GetSystemMetrics(SM_CYSCREEN) - height) / 2 };
     return p;
 }
 

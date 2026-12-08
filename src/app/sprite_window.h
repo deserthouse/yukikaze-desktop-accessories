@@ -48,17 +48,23 @@ protected:
     virtual void OnTrayEvent(UINT event, int x, int y);
     virtual void OnDoubleClick(POINT /*screen*/) {}
     virtual void OnRightClick(POINT screen) { PopupMenu(screen); }
+    // An opaque pixel under the mouse, in logical pixels.  HTCAPTION (the default) lets the system drag
+    // the window by it, as the 2003 accessories were dragged anywhere; an accessory that takes clicks
+    // itself answers HTCLIENT for those pixels and gets the client mouse messages through OnMessage.
+    virtual int OnHitTest(POINT /*logical*/) { return HTCAPTION; }
     virtual void OnDestroy() {}
     virtual void OnDisplayChange() {}
     virtual bool OnMessage(UINT, WPARAM, LPARAM, LRESULT*) { return false; }
     virtual int icon_res_id() const = 0;             // IDR_<MODULE>_ICON
 
     void set_section(const wchar_t* s) { section_ = s; }
+    static POINT ToLogical(POINT physical);           // client pixels -> logical pixels (hit testing)
     void RestorePosition(POINT default_logical);
     void RestorePositionPx(POINT default_physical);   // default anchored to the screen, not to the scale
     void SavePosition();
     // Where the originals put a new accessory: the bottom-right corner of the primary work area.
     POINT BottomRightOfWorkArea(int width, int height) const;
+    POINT CenterOfScreen(int width, int height) const;       // (the original calendar's default place)
     void SetTimerMs(int id, int ms) { SetTimer(hwnd_, static_cast<UINT_PTR>(id), static_cast<UINT>(ms), NULL); }
     void KillTimerId(int id) { KillTimer(hwnd_, static_cast<UINT_PTR>(id)); }
 
