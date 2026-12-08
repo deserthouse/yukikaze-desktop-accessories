@@ -1,0 +1,50 @@
+// Resource-compiler probe: every construct the Plan-B build needs (3-language string tables with
+// LANGUAGE ids, CJK text through code_page(65001) and \x escapes, BITMAP, ICON, custom "WAVE",
+// manifest with PerMonitorV2 + comctl32 v6, VERSIONINFO).  The bitmaps/icon/wave are generated
+// by tools/build.py right before windres runs.
+#pragma code_page(65001)
+#include <windows.h>
+
+LANGUAGE LANG_JAPANESE, SUBLANG_DEFAULT
+STRINGTABLE
+BEGIN
+    1       "終了"
+    2       "設定"
+    16      L"\x6483\x3066\x3068\x3001\x8A00\x3046\x304B\x3089\x2026"
+END
+
+LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED
+STRINGTABLE
+BEGIN
+    0x301   "退出"
+    0x302   "设置"
+END
+
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+STRINGTABLE
+BEGIN
+    0x601   "E&xit"
+    0x602   "&Settings"
+END
+
+LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
+101 BITMAP "probe.bmp"
+1 ICON "probe.ico"
+1 WAVE "probe.wav"
+
+1 VERSIONINFO
+FILEVERSION 2,0,0,0
+PRODUCTVERSION 2,0,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040004B0"
+        BEGIN
+            VALUE "FileDescription", "probe"
+        END
+    END
+END
+
+1 24 "toolchain_probe.manifest"
