@@ -13,6 +13,7 @@ before delivery.
 Pure stdlib (ctypes); the app itself is always given --quit-after as a safety net.
 """
 import ctypes
+import datetime
 import re
 import struct
 import subprocess
@@ -136,14 +137,33 @@ class Surface:
 
 
 def from_dump(path):
-    """A frame the app wrote with --dump: \"YKD1\" + u32 width + u32 height + premultiplied BGRA."""
+    """A frame the app wrote with --dump: "YKD1" + u32 width + u32 height (12 bytes) + premultiplied BGRA.
+    Returns None while the file is incomplete (the app may still be writing it)."""
     data = Path(path).read_bytes()
     if data[:4] != b"YKD1":
         raise ValueError("not a YKD1 frame: %s" % path)
     w, h = struct.unpack_from("<II", data, 4)
+    if len(data) < 12 + w * h * 4:
+        return None
     surf = Surface(w, h)
-    surf.load(data[16:16 + w * h * 4])
+    surf.load(data[12:12 + w * h * 4])
     return surf
+
+
+def wait_dump(path, timeout=5.0):
+    """The app's --dump file once it holds a complete frame."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if path.exists():
+            surf = None
+            try:
+                surf = from_dump(path)
+            except ValueError:
+                surf = None
+            if surf is not None:
+                return surf
+        time.sleep(0.05)
+    raise RuntimeError("no complete frame dump at %s" % path)
 
 
 def composite(src, background=0x00E8E8E8):
@@ -368,8 +388,9 @@ def run_case(name, args, want_windows=1, menu=False, settle=0.9, background=0x00
     folder = OUT / name
     folder.mkdir(parents=True, exist_ok=True)
     dump = folder / "frame.ykd"
-    if dump.exists():
-        dump.unlink()
+    for stale in (dump, folder / "frame.ykd.part"):
+        if stale.exists():
+            stale.unlink()
     log_path = folder / "settings" / ("log-%s.txt" % (option(args, "--accessory") or "launcher"))
     if menu:
         args = list(args) + ["--show", "menu"]
@@ -382,8 +403,8 @@ def run_case(name, args, want_windows=1, menu=False, settle=0.9, background=0x00
         time.sleep(settle)
         for i, hwnd in enumerate(windows_of(app.desk, app.proc.pid)):
             cls, title, _size = describe(hwnd)
-            if cls.startswith("Yukikaze.") and dump.exists() and dump.stat().st_size >= 16:
-                surf = from_dump(dump)                   # composed frame with alpha
+            if cls.startswith("Yukikaze."):
+                surf = wait_dump(dump)                     # composed frame with alpha
             else:
                 surf = capture_printwindow(hwnd, background)
             tag = "%02d_%s_%dx%d" % (i, cls.replace("#", "cls_"), surf.w, surf.h)
@@ -407,10 +428,11 @@ _ti(user32.GetWindowLongW, wt.HWND, ctypes.c_int)
 BASE = ["--time", "2026-12-09T10:10:30", "--pos", "100,100", "--lang", "ja", "--settings-dir", "settings"]
 
 
-def clock(variant, scale="1", time_of_day="10:10:30", extra=(), **kw):
-    return run_case("analog/v%d_s%s_%s%s" % (variant, str(scale).replace(".", "_"), time_of_day.replace(":", ""),
-                                             "".join("_" + e for e in extra[:2])),
-                    ["--accessory", "analog%d" % variant, "--time", "2026-12-09T" + time_of_day, "--pos", "100,100",
+def clock(kind, variant, scale="1", time_of_day="10:10:30", extra=(), **kw):
+    """One clock (kind analog / digital) at a fixed time; -> [(caption, Surface)]."""
+    return run_case("%s/v%d_s%s_%s%s" % (kind, variant, str(scale).replace(".", "_"), time_of_day.replace(":", ""),
+                                         "".join("_" + e.replace(":", "") for e in extra)),
+                    ["--accessory", "%s%d" % (kind, variant), "--time", "2026-12-09T" + time_of_day, "--pos", "100,100",
                      "--scale", str(scale), "--settings-dir", "settings"] + list(extra), **kw)
 
 
@@ -419,7 +441,7 @@ def case_analog_scales(_):
     items = []
     for v in range(4):
         for scale in ("1", "1.25", "1.5"):
-            items += [(("ANALOG%d scale %s " % (v, scale)) + c, s) for c, s in clock(v, scale)]
+            items += [(("ANALOG%d scale %s " % (v, scale)) + c, s) for c, s in clock("analog", v, scale)]
     sheet([items[i] for i in range(0, len(items), 3)] + [items[i] for i in range(1, len(items), 3)]
           + [items[i] for i in range(2, len(items), 3)],
           OUT / "analog_scales.png", columns=4, cell=(440, 440),
@@ -431,14 +453,14 @@ def case_analog_times(_):
     items = []
     for v, t in ((0, "00:00:00"), (0, "03:00:00"), (0, "07:42:51"), (0, "23:59:59"), (1, "00:00:00"), (1, "03:00:00"),
                  (2, "12:30:15"), (2, "18:37:12"), (3, "00:00:00"), (3, "10:10:30"), (3, "06:15:45"), (3, "21:50:05")):
-        items += [(("ANALOG%d %s " % (v, t)) + c, s) for c, s in clock(v, "1", t)]
+        items += [(("ANALOG%d %s " % (v, t)) + c, s) for c, s in clock("analog", v, "1", t)]
     sheet(items, OUT / "analog_times.png", columns=4, cell=(440, 440), title="ANALOG needles at fixed times (scale 1.0)")
 
 
 @register("analog_zoom")
 def case_analog_zoom(_):
     """Edge quality of the 1.25x / 1.5x resample against the 1.0x source: wing tip and laurel, 4x."""
-    got = {s: clock(0, s)[0][1] for s in ("1", "1.25", "1.5")}
+    got = {s: clock("analog", 0, s)[0][1] for s in ("1", "1.25", "1.5")}
     regions = ((250, 0, 110, 70), (20, 120, 110, 70), (150, 150, 110, 70))      # wing, laurel, centre (logical px)
     items = []
     for scale, k in (("1", 1.0), ("1.25", 1.25), ("1.5", 1.5)):
@@ -460,6 +482,172 @@ def case_analog_dialogs(_):
     sheet(items, OUT / "analog_dialogs.png", columns=2, cell=(420, 480), title="ANALOG settings dialog and menu: ja / zh / en")
 
 
+# ------------------------------------------------------------------ digital clocks
+# plate size and the rectangle holding the digits, per variant (logical pixels)
+DIGITAL = {
+    0: ((504, 190), (208, 95, 224, 66)),
+    1: ((307, 118), (127, 57, 124, 42)),
+    2: ((230, 89), (94, 41, 98, 30)),
+    3: ((185, 71), (73, 31, 84, 26)),
+}
+
+_bmp_cache = {}
+
+
+def tools_path():
+    """tools/ importable (emu, bmp_colors): they read the originals and the exported assets."""
+    if str(ROOT / "tools") not in sys.path:
+        sys.path.insert(0, str(ROOT / "tools"))
+
+
+def exported_bmp(variant, res_id):
+    """(r, g, b) rows of an exported original bitmap, exactly as the build embeds it."""
+    if (variant, res_id) not in _bmp_cache:
+        tools_path()
+        from bmp_colors import read_bmp
+        _bmp_cache[(variant, res_id)] = read_bmp(ROOT / "src" / "res" / "assets" / ("digital%d" % variant) / ("bmp%d.bmp" % res_id))[4]
+    return _bmp_cache[(variant, res_id)]
+
+
+def original_frame(variant, start, ticks):
+    """What the ORIGINAL DIGITAL<variant> shows after `ticks` consecutive timer ticks, all at the
+    time `ticks[0]`: its blit plan recorded by the emulator oracle (tools/emu.py), applied to the
+    exported bitmaps with the same boolean operations.  -> (w, h, rows of (b, g, r, a))."""
+    tools_path()
+    from emu import DigitalOracle
+    oracle = DigitalOracle(variant, start)
+    for now in ticks:
+        plan = oracle.frame(now)
+    plate = exported_bmp(variant, 101)
+    key = plate[0][0]
+    frame = [[None if c == key else c for c in row] for row in plate]         # None = outside the window region
+    b = plan[1]                                                                # the colon, SRCCOPY
+    colon = exported_bmp(variant, b.bmp)
+    for j in range(b.h):
+        for i in range(b.w):
+            if frame[b.y + j][b.x + i] is not None:
+                frame[b.y + j][b.x + i] = colon[b.sy + j][b.sx + i]
+    for d in range(6):                                                         # (destination AND mask) OR glyph
+        mask, glyph = plan[2 + 2 * d], plan[3 + 2 * d]
+        m, g = exported_bmp(variant, mask.bmp), exported_bmp(variant, glyph.bmp)
+        for j in range(mask.h):
+            for i in range(mask.w):
+                p = frame[mask.y + j][mask.x + i]
+                if p is None:
+                    continue
+                mm, gg = m[mask.sy + j][mask.sx + i], g[mask.sy + j][mask.sx + i]
+                frame[mask.y + j][mask.x + i] = tuple((p[k] & mm[k]) | gg[k] for k in range(3))
+    rows = [[(c[2], c[1], c[0], 255) if c else (0, 0, 0, 0) for c in row] for row in frame]
+    return plan[0].w, plan[0].h, rows
+
+
+def second_before(hms):
+    """(h, m, s) one second earlier - where a flip towards `hms` starts."""
+    d = datetime.datetime(2026, 12, 9, hms[0], hms[1], hms[2]) - datetime.timedelta(seconds=1)
+    return (d.hour, d.minute, d.second)
+
+
+@register("digital_exact")
+def case_digital_exact(_):
+    """Pixel-for-pixel: the app's composed frame against the original's blit plan at scale 1.0,
+    for settled times and for frozen mid-flip frames.  Needs the originals + unicorn.
+    Returns the number of differing pixels (0 = pass)."""
+    try:
+        import unicorn  # noqa: F401
+    except ImportError:
+        print("SKIP digital_exact: unicorn not available")
+        return 0
+    if not (ROOT / "extracted" / "YUKIKAZE" / "CLOCK" / "DIGITAL0.EXE").exists():
+        print("SKIP digital_exact: originals not available")
+        return 0
+    checks = []
+    for v in range(4):
+        for t in ("00:00:00", "09:59:59", "10:00:00", "12:34:56", "19:59:59", "20:00:00", "23:59:59"):
+            checks.append((v, t, None))
+        for t in ("12:34:56", "10:00:00", "00:00:00", "12:01:00"):
+            for k in range(4):
+                checks.append((v, t, k))
+    bad_total = 0
+    for v, t, k in checks:
+        hms = tuple(int(x) for x in t.split(":"))
+        got = clock("digital", v, "1", t, () if k is None else ("--frame", str(k)))[0][1]
+        if k is None:
+            w, h, rows = original_frame(v, hms, [hms] * 5)          # the harness captures well after the 4th repaint
+        else:
+            w, h, rows = original_frame(v, second_before(hms), [hms] * (k + 1))
+        raw = got.bgra()
+        bad = [(x, y) for y in range(h) for x in range(w)
+               if raw[(y * w + x) * 4:(y * w + x) * 4 + 4] != bytes(rows[y][x])]
+        if bad:
+            x, y = bad[0]
+            bad_total += len(bad)
+            print("MISMATCH digital%d %s repaint %s: %d of %d pixels differ; first at (%d,%d): app %s original %s" % (
+                v, t, k, len(bad), w * h, x, y, tuple(raw[(y * w + x) * 4:(y * w + x) * 4 + 4]), rows[y][x]))
+    print("digital_exact: %d frames compared pixel by pixel, %d differing pixels" % (len(checks), bad_total))
+    return bad_total
+
+
+@register("digital_scales")
+def case_digital_scales(_):
+    for v in range(4):
+        items = []
+        for scale in ("1", "1.25", "1.5"):
+            items += [(("DIGITAL%d scale %s " % (v, scale)) + c, s) for c, s in clock("digital", v, scale)]
+        (pw, ph), _ = DIGITAL[v]
+        sheet(items, OUT / ("digital_scales_v%d.png" % v), columns=1, cell=(max(int(pw * 1.5) + 24, 420), int(ph * 1.5) + 44),
+              title="DIGITAL%d at 10:10:30: scale 1.0 / 1.25 / 1.5" % v)
+
+
+@register("digital_times")
+def case_digital_times(_):
+    """Digits area (x2) of settled frames at times that exercise leading zeros, rolls and 23:59:59."""
+    for v in range(4):
+        items = []
+        for t in ("00:00:00", "01:01:01", "09:59:59", "10:10:10", "12:34:56", "19:59:59", "20:00:00", "23:59:59"):
+            surf = clock("digital", v, "1", t)[0][1]
+            x, y, w, h = DIGITAL[v][1]
+            items.append(("DIGITAL%d %s" % (v, t), zoom(surf, x, y, w, h, 2)))
+        sheet(items, OUT / ("digital_times_v%d.png" % v), columns=2,
+              cell=(max(DIGITAL[v][1][2] * 2 + 16, 250), DIGITAL[v][1][3] * 2 + 44),
+              title="DIGITAL%d digits x2 at settled times" % v)
+
+
+# (time shown when the flip ends, a short label)
+FLIPS = (("12:34:56", "5 -> 6"), ("10:00:00", "09 -> 10"), ("00:00:00", "day flap"), ("12:01:00", "0 -> 1 jump"))
+
+
+@register("digital_flip")
+def case_digital_flip(_):
+    """The four repaints of each transition (--frame 0..3), digits area magnified.
+    Rows: 12:34:55 -> 56 (ones flap); 09:59:59 -> 10:00:00 (tens and ones flap); 23:59:59 -> 0:00:00
+    (the day's 3 -> 0 flap, column 10); 12:00:59 -> 12:01:00 (the ones digit jumps without flapping -
+    the original's quirk)."""
+    for v in (0, 1, 2, 3):
+        items = []
+        k4 = v != 0
+        for t, what in FLIPS:
+            for k in range(4):
+                surf = clock("digital", v, "1", t, ("--frame", str(k)))[0][1]
+                x, y, w, h = DIGITAL[v][1]
+                items.append(("%s %s repaint %d" % (what, t, k), zoom(surf, x, y, w, h, 4 if k4 else 2)))
+        cw, ch = DIGITAL[v][1][2] * (4 if k4 else 2), DIGITAL[v][1][3] * (4 if k4 else 2)
+        sheet(items, OUT / ("digital_flip_v%d.png" % v), columns=4, cell=(max(cw + 16, 250), ch + 44),
+              title="DIGITAL%d flip animation: columns = repaint 0 / 1 / 2 / 3 after the new second" % v)
+
+
+@register("digital_dialogs")
+def case_digital_dialogs(_):
+    items = []
+    for lang in ("ja", "zh", "en"):
+        items += [("[settings %s] " % lang + c, s) for c, s in
+                  run_case("digital/settings_" + lang, ["--accessory", "digital1"] + BASE + ["--scale", "1", "--lang", lang,
+                                                        "--show", "settings"], want_windows=2)]
+        items += [("[menu %s] " % lang + c, s) for c, s in
+                  run_case("digital/menu_" + lang, ["--accessory", "digital1"] + BASE + ["--scale", "1", "--lang", lang], menu=True)
+                  if "menu" in c]
+    sheet(items, OUT / "digital_dialogs.png", columns=2, cell=(420, 480), title="DIGITAL settings dialog and menu: ja / zh / en")
+
+
 def main():
     names = sys.argv[1:]
     if not names or names == ["list"]:
@@ -474,8 +662,11 @@ def main():
             continue
         t0 = time.time()
         try:
-            fn(None)
-            print("OK   %s (%.1fs)" % (name, time.time() - t0))
+            result = fn(None)
+            # a case may also compare pixels: a non-zero count is a failure
+            mismatches = result if isinstance(result, int) else 0
+            print("%s %s (%.1fs)" % ("FAIL" if mismatches else "OK  ", name, time.time() - t0))
+            failed += 1 if mismatches else 0
         except Exception as ex:
             failed += 1
             print("FAIL %s: %s" % (name, ex))
