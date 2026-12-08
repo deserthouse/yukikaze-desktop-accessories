@@ -38,6 +38,7 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 .venv/Scripts/python.exe -I -X utf8 tools/golden_vectors.py   # 重新录制黄金向量（需原件 + unicorn）
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py list          # 截图用例清单
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py analog_scales  # 某个用例 -> tests/out/shots/*.png
+.venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py digital_exact   # 像素级对拍（需原件 + unicorn）
 .venv/Scripts/python.exe -I -X utf8 tools/emu.py <变体> <时> <分> <秒>    # 原版 ANALOG WM_PAINT 的指针多边形
 ```
 
@@ -45,9 +46,15 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 
 - 双精度一律走 SSE2（`-msse2 -mfpmath=sse`）；模拟时钟指针几何逐像素对齐原版，依据
   `tests/golden/analog_hands.txt`（完整角度域 3360 条）。
+- 数字时钟的翻页状态机（`src/accessories/digital_plan.cpp`）逐帧对齐原版，依据
+  `tests/golden/digital_frames.txt`（4 变体 × 2819 帧）；改动后跑 `tools/test.py golden.digital`。
+- **贴图类配件的验收门禁是像素级对拍**：程序 `--dump` 的合成帧必须与"原版录制的 BitBlt 计划 + 导出
+  位图 + 原版位运算"的参考帧逐字节相等（数字时钟的 `digital_exact` 是范本，后续模块照做）。
 - 32bpp 表面是**预乘 BGRA**：任何重采样/合成后都必须满足 `颜色 ≤ alpha`，否则 AlphaBlend/DWM 出绿点。
 - 色键素材：只有与 (0,0) 像素**完全相同**的颜色透明（与原版窗口区域逐扫描线判定一致）。
 - 对话框模板用代码生成（`app::DialogTemplate`），文案全部来自 `src/i18n/strings_{ja,zh,en}.txt`
   （`tools/gen_strings.py` 生成 `strings_gen.*`，三文件键集必须一致）。
 - 文本键不能叫 `small` / `hyper`（rpcndr.h 的宏）。
 - 原版 `fsin/fcos` 运行在 MSVC 控制字 `0x27F`（53 位）下；Unicorn 默认控制字是 0（24 位），录制前必须设置。
+- 记录器 `tools/emu.py` 的 stdcall 参数表必须准确（BitBlt 是 9 个参数）：错了不会当场报错。参考侧的
+  工具也会错——先验证仪器，再下根因结论。
