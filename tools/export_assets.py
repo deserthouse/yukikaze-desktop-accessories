@@ -12,13 +12,14 @@ Resource ids of the original per-EXE namespaces collide, so each module gets a 1
     new id = module base + original id
 
 Output (all regenerated on every build, none of it tracked in git):
-    src/res/assets/<module>/bmp<id>.bmp, icon.ico      src/res/assets/wave/<name>.wav
+    src/res/assets/<module>/bmp<id>.bmp, icon.ico      verbatim original resources
+    src/res/assets/<module>/years.bmp                  calendars only: the year plaques, 2000..2099
+    src/res/assets/wave/<name>.wav
     src/res/yukikaze_assets_gen.rc                     src/res/resource_ids.h
 
 Run with:  python -I -X utf8 tools/export_assets.py
 """
 import hashlib
-import shutil
 import struct
 import sys
 from pathlib import Path
@@ -124,6 +125,7 @@ def export_module(rel, key, base, rc_lines, id_lines):
         old.unlink()
 
     tag = key.upper()
+    dibs = dict(bmps)
     for rid, dib in sorted(bmps):
         if not (100 <= rid <= 199):
             raise SystemExit("%s: bitmap id %d does not fit its slot" % (rel, rid))
@@ -135,7 +137,90 @@ def export_module(rel, key, base, rc_lines, id_lines):
     (out_dir / "icon.ico").write_bytes(ico)
     rc_lines.append('%d ICON "assets/%s/icon.ico"' % (base + groups[0][0], key))
     id_lines.append("#define IDR_%s_ICON %d" % (tag, base + groups[0][0]))
-    return len(bmps), len(icons)
+    return len(bmps), len(icons), dibs
+
+
+# The calendars ship year plaques for 2000..2010 only - and destroy their window in any other year.
+# 2011..2099 are composed from those eleven.  Every plaque is the same embossed box, and the last two
+# digits sit in disjoint column ranges, so a plaque is   box + tens ink + ones ink,  where an ink is
+# what its plaque adds to plaque 2000:
+#     ones digit b    = the ones ink of plaque 200b                       (verbatim)
+#     tens digit 1    = the tens ink of plaque 2010                       (verbatim)
+#     tens digit a>1  = the ones ink of plaque 200a, moved one digit pitch left - no original shows
+#                       these; the rule reproduces 2010 from 2001 in the large calendar to within 12
+#                       levels, the small one rasterised its "1" thinner (hence 1 is never moved)
+#                       plaque width  plaque pitch  plaque height  first ones column  digit pitch
+YEAR_PLAQUES = {"calendar1": (35, 14, 13, 25, 8), "calendar2": (29, 12, 11, 20, 6)}
+# (worst, mean) difference tolerated when 2010 is rebuilt from 2001 with the rule, in 0..255 levels
+YEAR_RULE_TOLERANCE = {"calendar1": (16, 1.0), "calendar2": (96, 3.0)}
+
+
+def dib_rows(dib):
+    """Rows (top-down) of an uncompressed 24-bpp DIB as byte strings of BGR triples."""
+    hdr_size, w, h, planes, bpp, comp = struct.unpack_from("<IiiHHI", dib, 0)
+    assert bpp == 24 and comp == 0, "only uncompressed 24-bpp plaques are expected"
+    stride = (w * 3 + 3) & ~3
+    assert h > 0
+    return [bytes(dib[hdr_size + (h - 1 - y) * stride:hdr_size + (h - 1 - y) * stride + w * 3]) for y in range(h)], w
+
+
+def year_strip(dib, key):
+    """The plaque sheet's year column as a strip of 100 plaques, 2000..2099 (BITMAPINFOHEADER + bits).
+    Plaques 2000..2010 are the originals byte for byte, so the frame of an in-range year is unchanged."""
+    width, pitch, box, ones_x, shift = YEAR_PLAQUES[key]
+    rows, w = dib_rows(dib)
+    assert w >= width, (key, w)
+    plaques = [[r[:3 * width] for r in rows[pitch * n:pitch * n + box]] for n in range(11)]
+    base = plaques[0]
+
+    def ink(p, y, x):
+        """What plaque p adds to plaque 2000 at column x; nothing outside the plaque."""
+        if not 0 <= x < width:
+            return 0, 0, 0
+        return tuple(a - b for a, b in zip(p[y][3 * x:3 * x + 3], base[y][3 * x:3 * x + 3]))
+
+    def moved(p, y, x):
+        """The ink of plaque p one digit pitch to the left."""
+        return ink(p, y, x + shift)
+
+    # plaques 2001..2009 change the ones digit only (nothing left of it), 2010 changes the tens digit
+    for n in range(1, 11):
+        left = [ink(plaques[n], y, x) != (0, 0, 0) for y in range(box) for x in range(ones_x)]
+        right = [ink(plaques[n], y, x) != (0, 0, 0) for y in range(box) for x in range(ones_x, width)]
+        assert any(left) if n == 10 else not any(left) and any(right), (key, n)
+
+    # the original's own witness of the rule: 2010's tens digit is 2001's ones digit, moved
+    diff = []
+    for y in range(box):
+        for x in range(width):
+            for k in range(3):
+                got = min(255, max(0, base[y][3 * x + k] + moved(plaques[1], y, x)[k]))
+                diff.append(abs(got - plaques[10][y][3 * x + k]))
+    worst, mean = max(diff), sum(diff) / len(diff)
+    assert worst <= YEAR_RULE_TOLERANCE[key][0] and mean <= YEAR_RULE_TOLERANCE[key][1], (
+        "%s: the plaque rule does not reproduce 2010 (worst %d, mean %.2f)" % (key, worst, mean))
+
+    strip = []
+    for n in range(100):
+        a, b = divmod(n, 10)
+        if n <= 10:
+            strip += [r[:3 * width] for r in rows[pitch * n:pitch * n + pitch]]   # the original plaque and the row below it
+            continue
+        for y in range(box):
+            row = bytearray()
+            for x in range(width):
+                tens = ink(plaques[10], y, x) if a == 1 else moved(plaques[a], y, x)
+                row += bytes(min(255, max(0, c + t + o)) for c, t, o in zip(base[y][3 * x:3 * x + 3], tens, ink(plaques[b], y, x)))
+            strip.append(bytes(row))
+        strip.append(rows[box][:3 * width])                             # the separator row, as below every original
+    assert all(len(r) == 3 * width for r in strip) and len(strip) == pitch * 100
+    for n in range(11):                                                 # the originals, byte for byte, where they were
+        assert strip[pitch * n:pitch * n + box] == [r[:3 * width] for r in rows[pitch * n:pitch * n + box]]
+    stride = (width * 3 + 3) & ~3
+    height = pitch * 100
+    header = struct.pack("<IiiHHIIiiII", 40, width, height, 1, 24, 0, stride * height, 0, 0, 0, 0)
+    bits = b"".join(row.ljust(stride, b"\0") for row in reversed(strip))
+    return header + bits
 
 
 def main():
@@ -144,10 +229,16 @@ def main():
     n_bmp = n_ico = 0
     print("%-12s %4s %5s   bitmaps" % ("module", "bmps", "icon"))
     for rel, key, base in MODULES:
-        nb, ni = export_module(rel, key, base, rc_lines, id_lines)
+        nb, ni, dibs = export_module(rel, key, base, rc_lines, id_lines)
         n_bmp += nb
         n_ico += ni
-        print("%-12s %4d %5d" % (key, nb, ni))
+        extra = ""
+        if key in YEAR_PLAQUES:
+            (ASSETS / key / "years.bmp").write_bytes(dib_to_bmp(year_strip(dibs[103], key)))
+            rc_lines.append('%d BITMAP "assets/%s/years.bmp"' % (base + 150, key))
+            id_lines.append("#define IDR_%s_BMP150 %d" % (key.upper(), base + 150))     # the year plaques, 2000..2099
+            extra = "  + year strip"
+        print("%-12s %4d %5d%s" % (key, nb, ni, extra))
 
     wave_dir = ASSETS / "wave"
     wave_dir.mkdir(parents=True, exist_ok=True)
