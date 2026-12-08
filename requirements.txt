@@ -1,0 +1,6 @@
+# Analysis + test tooling for the YUKIKAZE desktop-accessory rebuild.
+#   pefile/capstone: static inspection of the originals; unicorn: the behaviour oracle (tools/emu.py).
+# Everything runs inside the project's .venv; runtime code needs no Python.
+pefile==2024.8.26
+capstone==5.0.7
+unicorn==2.1.4
