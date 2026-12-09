@@ -7,7 +7,11 @@ Requires the extracted originals (extracted/YUKIKAZE, untrusted, only ever *inte
 emulator) and unicorn; the generated files are committed so the tests themselves need neither.
 """
 import collections
+import itertools
+import math
 import random
+import re
+import struct
 import sys
 from pathlib import Path
 
@@ -1144,6 +1148,486 @@ def write_photostand():
     ], photo_lines())
 
 
+# ---------------------------------------------------------------- mascot
+
+from emu import MascotOracle
+import bmp_colors
+
+# The flight's globals as a tick line of mascot_ticks.txt carries them after "="
+MASCOT_GLOBALS = ("x", "y", "dir", "bank", "angle", "state", "count", "patience", "mode", "side", "tx", "ty", "dx", "dy",
+                  "case")
+
+def mascot_frame_table(kind):
+    """What WM_CREATE loads by slot (direction + 8 * bank): three banks of seven frames, each closed by one
+    single frame (124, 126, 123 for the Super Sylph; 151, 152, 148 for Mave)."""
+    base, singles = (101, (124, 126, 123)) if kind == 0 else (127, (151, 152, 148))
+    return [frame for bank in range(3) for frame in [base + 7 * bank + i for i in range(7)] + [singles[bank]]]
+
+
+MASCOT_FRAMES = {kind: mascot_frame_table(kind) for kind in (0, 1)}
+
+MASCOT_SECTORS = [(1, 1), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (5, 1), (5, 2), (4, 2), (3, 2), (2, 2), (1, 2)]
+
+MASCOT_TICK_CODE = (0x401000, 0x401E60)        # the timer procedure and its helpers; the region builder follows
+
+
+def mascot_mascot(kind, action, seed, screen, regions=False, folder=None):
+    """A mascot as the original starts one: [mascot] type = kind, action = action, on a screen of `screen`,
+    srand(time()) with time() answering `seed`; in the working directory `folder`."""
+    ini = {("mascot", "type"): kind, ("mascot", "action"): action}
+    return MascotOracle(ini=ini, screen=screen, seed=seed, regions=regions, **({"folder": folder} if folder else {}))
+
+
+def mascot_tick_text(s, frame):
+    """A tick's results: the flight's globals (the heading as the bits of its float), then what the tick
+    did to its window and the frame it paints afterwards."""
+    fields = ["%08x" % s["angle"] if name == "angle" else str(s[name]) for name in MASCOT_GLOBALS]
+    return " ".join(fields + [str(s["moves"]), "-" if s["region"] is None else str(s["region"]), str(frame), "%08x" % s["rand"]])
+
+
+def mascot_flight(name, kind, action, seed, screen, inputs, commands=None, folder=None):
+    """One recorded flight: `inputs(o, rng, screen)` yields what each tick's desktop answers, as
+    (text, cursor, foreground, tray) for MascotOracle.tick(); `commands` = {tick: [menu ids]} are the
+    tray menu entries chosen before that tick; `folder` = its working directory.  -> (lines, the oracle)."""
+    o = mascot_mascot(kind, action, seed, screen, folder=folder)
+    if folder is not None:                        # its ini is yukikaze.ini in the working directory: what follows its
+        asked = [a[3] for name, a in o.events if name == "GetPrivateProfileIntA"]   # last backslash is cut off first
+        assert asked == [folder[:folder.rfind("\\") + 1] + "yukikaze.ini"] * 2, asked
+    lines = ["C %s %d %d %d %d %d" % ((name, kind, action, seed) + screen)]
+    for tick, (text, cursor, foreground, tray) in enumerate(inputs(o, random.Random(seed * 7919), screen)):
+        frames = o.frames()
+        for menu_id in (commands or {}).get(tick, ()):
+            shape = o.command_shape(menu_id)
+            frames = o.frames()                   # an airframe entry reloads every frame
+            lines.append("K %d %s" % (menu_id, "-" if shape is None else shape))
+        s = o.tick(cursor, foreground, tray)
+        frame = o.paint()[0].bmp
+        assert frame == frames[s["dir"] + 8 * s["bank"]], (name, tick, s, frame)   # it paints the slot it shows
+        assert s["type"] == (o.e.u32(o.G_TYPE)), (name, tick)
+        lines.append("%s = %s" % (text, mascot_tick_text(s, frame)))
+    return lines, o
+
+
+# ---- what the desktop answers: input generators (text, cursor, foreground, tray)
+def mascot_mouse(point):
+    while True:
+        yield ("M %d %d" % point, point, False, False)
+
+
+def mascot_walk(rng, base, step, screen):
+    x, y = base
+    while True:
+        x = min(max(x + rng.randint(-step, step), -30), screen[0] + 30)
+        y = min(max(y + rng.randint(-step, step), -30), screen[1] + 30)
+        yield ("M %d %d" % (x, y), (x, y), False, False)
+
+
+def mascot_jumps(rng, screen):
+    """A cursor that stays put for 20..60 ticks, then jumps somewhere on the screen."""
+    while True:
+        point = (rng.randint(-10, screen[0] + 10), rng.randint(-10, screen[1] + 10))
+        for _ in range(rng.randint(20, 60)):
+            yield ("M %d %d" % point, point, False, False)
+
+
+def mascot_hover(o, rng, _screen):
+    """The cursor glued to the mascot, always within the 31 pixels that hold it still: it sits and jitters
+    until it catches the cursor (about every hundred ticks), which then moves off it again."""
+    offsets = ((0, 0), (5, 5), (-3, 7), (20, -10), (29, 0), (0, -30), (10, 10), (-20, 15))
+    while True:
+        s = o.state()
+        dx, dy = rng.choice(offsets)
+        point = (s["x"] + dx, s["y"] + dy)
+        yield ("M %d %d" % point, point, False, False)
+
+
+def mascot_edges(o, rng, screen):
+    """The cursor at the screen's corners and edges, over its edge, where the mascot itself starts."""
+    sw, sh = screen
+    for point in ((0, 0), (sw - 1, 0), (0, sh - 1), (sw - 1, sh - 1), (sw, 0), (-5, -5), (sw + 5, sh + 5), (sw // 2, 0),
+                  (0, sh // 2), (sw - 1, sh // 2), (119, 117), (sw - 119, sh - 117)):
+        for _ in range(rng.randint(50, 90)):
+            yield ("M %d %d" % point, point, False, False)
+
+
+def mascot_windows(o, rng, screen):
+    """The foreground window: one that moves about, none, the mascot's own, one whose frame hangs over the
+    screen's top (a maximized window: top <= 0; one with its top edge exactly on the screen's), or lies
+    below its bottom; the task bar: there (at the bottom, narrow, docked right), hidden above the screen
+    (as wide as the screen, wider than it, docked right), or not found at all.  Never no window and no task
+    bar in the same tick: with no rectangle to be had the original went for whatever its stack held from
+    the message before, which is nothing to copy."""
+    sw, sh = screen
+    fg, taskbar = (100, 100, 900, 700), (0, sh - 40, sw, sh)
+    while True:
+        if rng.random() < 0.03:
+            what = rng.choice(("window", "window", "window", "none", "self", "over", "top0", "under"))
+            left, top = rng.randint(-200, sw - 150), rng.randint(1, sh - 120)
+            fg = {"window": (left, top, left + rng.randint(200, 900), top + rng.randint(150, 700)), "none": None,
+                  "self": "self", "over": (100, -8, 900, 700), "top0": (100, 0, 900, 700),
+                  "under": (100, sh + 10, 900, sh + 600)}[what]
+        if rng.random() < 0.02:
+            taskbar = rng.choice(((0, sh - 40, sw, sh), (0, sh - 30, sw, sh), (0, -40, sw, 0), (sw - 300, -40, sw, 0),
+                                  (-500, -40, 100, 0), (-500, -40, sw + 100, 0), None, (sw - 300, sh - 40, sw, sh),
+                                  (0, 0, 40, sh)))
+        if taskbar is None and not (fg == "self" or (isinstance(fg, tuple) and 0 < fg[1] <= sh)):
+            # no rectangle to be had, otherwise: a window it can go for, then
+            left, top = rng.randint(0, sw - 150), rng.randint(1, sh - 120)
+            fg = (left, top, left + rng.randint(200, 900), top + rng.randint(150, 700))
+        fg_text = "-" if fg is None else ("self" if fg == "self" else ",".join(str(v) for v in fg))
+        tray_text = "-" if taskbar is None else ",".join(str(v) for v in taskbar)
+        yield ("W %s %s" % (fg_text, tray_text), None, fg, taskbar)
+
+
+def mascot_modes(o, rng, screen):
+    """The flight that changes pattern by the menu: windows until the entry "mouse" (before tick 500), then
+    a cursor that wanders - the cursor is told every tick, as the real one always could be - and windows
+    again from the entry "window" (before tick 1200) on."""
+    windows = mascot_windows(o, rng, screen)
+    x, y = 900, 500
+    for tick in itertools.count():
+        if 500 <= tick < 1200:
+            x = min(max(x + rng.randint(-8, 8), 0), screen[0] - 1)
+            y = min(max(y + rng.randint(-8, 8), 0), screen[1] - 1)
+            yield ("M %d %d" % (x, y), (x, y), False, False)
+        else:
+            yield next(windows)
+
+
+def mascot_perches(o, rng, screen):
+    """The foreground window stays where it is for 150..300 ticks at a time - long enough for the mascot to
+    reach its corner and catch it; the task bar is at the bottom throughout."""
+    sw, sh = screen
+    taskbar = (0, sh - 40, sw, sh)
+    tray_text = "%d,%d,%d,%d" % taskbar
+    while True:
+        left, top = rng.randint(1, sw - 200), rng.randint(1, sh - 150)
+        fg = (left, top, left + rng.randint(200, 800), top + rng.randint(150, 600))
+        fg_text = ",".join(str(v) for v in fg)
+        for _ in range(rng.randint(150, 300)):
+            yield ("W %s %s" % (fg_text, tray_text), None, fg, taskbar)
+
+
+def take(count, items):
+    return itertools.islice(items, count)
+
+
+# name, airframe, action, seed, screen, ticks, inputs, menu entries before a tick, working directory
+MASCOT_FLIGHTS = (
+    ("still", 0, 0, 1, (1920, 1080), 1500, lambda o, rng, screen: mascot_mouse((300, 700)), None, None),
+    ("drift", 0, 0, 2, (1920, 1080), 1500, lambda o, rng, screen: mascot_walk(rng, (600, 400), 3, screen), None, None),
+    ("jumps", 0, 0, 3, (1920, 1080), 1800, lambda o, rng, screen: mascot_jumps(rng, screen), None, None),
+    ("airframes", 1, 0, 5, (1920, 1080), 1500, lambda o, rng, screen: mascot_mouse((1700, 900)),
+     {300: [40007], 600: [40006], 900: [40006], 1200: [40007]}, None),     # Mave; already Mave; Sylph; already Sylph; Mave
+    ("windows", 0, 1, 6, (1920, 1080), 2400, lambda o, rng, screen: mascot_windows(o, rng, screen), None, None),
+    ("small_screen", 1, 0, 7, (1024, 600), 1200, lambda o, rng, screen: mascot_mouse((500, 300)), None, "C:\\GAME"),
+    ("modes", 0, 1, 8, (2560, 1440), 1800, lambda o, rng, screen: mascot_modes(o, rng, screen),
+     {500: [40002], 1200: [40003], 1500: [40005]}, None),                      # mouse; window again; no such entry
+    ("edges", 1, 0, 9, (1280, 720), 1000, lambda o, rng, screen: mascot_edges(o, rng, screen), None, None),
+    ("perches", 1, 1, 10, (1920, 1080), 2200, lambda o, rng, screen: mascot_perches(o, rng, screen), None, None),
+    # a screen too small for anywhere to be 251 pixels from anywhere: every one of its ten tries is used up
+    ("tiny", 0, 0, 12, (320, 240), 600, lambda o, rng, screen: mascot_mouse((50, 60)), None, None),
+)
+
+MASCOT_HOVER_TICKS = 2500
+MASCOT_CATCH_EXITS = (0x4012CA, 0x4012FC, 0x401333)   # at a catch: off to the left, off to the right, a random point
+
+
+def mascot_hover_flight():
+    """The "hover" flight - the cursor glued to the mascot, a catch about every hundred ticks - with its
+    seed chosen so that all three exits a catch can take occur; -> (name, seed, (lines, the oracle))."""
+    for seed in itertools.count(4):
+        flight, o = mascot_flight("hover", 0, 0, seed, (1920, 1080),
+                                  lambda o, rng, screen: take(MASCOT_HOVER_TICKS, mascot_hover(o, rng, screen)))
+        if all(any(begin <= va < begin + size for begin, size in o.executed) for va in MASCOT_CATCH_EXITS):
+            return "hover", seed, (flight, o)
+        assert seed < 1000, "no seed brings all three exits of a catch about"
+
+MASCOT_LONG_HAUL = (7680, 4320)            # the long-haul flight's screen: three times 2560 wide
+MASCOT_LONG_HAUL_TICKS = 900
+
+
+def mascot_corner(_o, _rng, screen):
+    """No foreground window, and a task bar hidden above the screen and wider than it: the prey is the
+    screen's bottom-left corner, for good."""
+    sw, _sh = screen
+    while True:
+        yield ("W - %d,%d,%d,%d" % (-500, -40, sw + 100, 0), None, None, (-500, -40, sw + 100, 0))
+
+
+def mascot_long_haul_flight():
+    """The "long_haul" flight, over a screen three times 2560 pixels wide (a row of three monitors), where
+    the original runs out of patience - 150 ticks - on its way to the far end of it - with its seed chosen
+    so that this happens; -> (name, seed, (lines, the oracle))."""
+    for seed in itertools.count(11):
+        flight, o = mascot_flight("long_haul", 0, 1, seed, MASCOT_LONG_HAUL,
+                                  lambda o, rng, screen: take(MASCOT_LONG_HAUL_TICKS, mascot_corner(o, rng, screen)))
+        if any(int(line.split(" = ")[1].split()[7]) == 150 for line in flight if " = " in line):
+            return "long_haul", seed, (flight, o)
+        assert seed < 1000, "no seed makes the mascot run out of patience"
+
+
+MASCOT_WITHIN, MASCOT_BESIDE, MASCOT_STEP = 0x401E20, 0x401CC0, 0x401900
+
+
+def mascot_step_lines():
+    """-> lines: the original's three helpers called directly, around their boundaries - its "within"
+    test (N), its test of a turn (B) and its step towards a target (T) - where no recorded flight arrives
+    by chance."""
+
+    def f32(value):
+        return struct.unpack("<f", struct.pack("<f", value))[0]
+
+    e = mascot_mascot(0, 0, 1, (1920, 1080)).e
+    lines = []
+
+    def within(x0, y0, x1, y1, r):                  # (x0, y0, r, x1, y1, 1): the 1 is its "1 + r"
+        return e.call(MASCOT_WITHIN, [x0, y0, r, x1, y1, 1]) & 0xFF
+
+    cases = {(0, 0, dx, dy, r) for r in (0, 1, 2) for dx in range(-(r + 3), r + 4) for dy in range(-(r + 3), r + 4)}
+    cases |= {(0, 0, dx, dy, 30) for dx in range(-33, 34) for dy in range(-33, 34)}
+    for r in (150, 250):                            # rings of points at and just around the radius itself
+        for tenth_degree in range(0, 3600, 5):
+            for radius in (r - 1, r, r + 1, r + 2):
+                angle = tenth_degree * math.pi / 1800
+                cases.add((0, 0, int(round(radius * math.cos(angle))), int(round(radius * math.sin(angle))), r))
+    cases |= {(-269, 500, 100, 500, 150), (-269, 500, -119, 500, 150), (-5, -5, 25, 24, 30), (-5, -5, 26, 25, 30),
+              (65536, 0, 0, 0, 150), (65535, 0, 0, 0, 150), (65537, 0, 0, 0, 150), (65536, 1, 0, 0, 150),
+              (2000000000, 2000000000, -2000000000, 0, 150), (-2000000000, 0, 2000000000, 0, 250)}
+    for x0, y0, x1, y1, r in sorted(cases):
+        lines.append("N %d %d %d %d %d = %d" % ((x0, y0, x1, y1, r) + (within(x0, y0, x1, y1, r),)))
+
+    def beside(x, y):
+        return e.call(MASCOT_BESIDE, [x, y]) & 0xFF
+
+    points = {(x, y) for x in range(-130, 131) for y in (-1, 0, 1)}                 # about the axis its two halves meet on
+    points |= {(x, y) for x in range(-125, 126, 5) for y in range(-125, 246, 5)}   # and all over both of them
+    for y in range(-241, 245):                                                      # at and just around both circles
+        offset = y - 120 if y >= 0 else y + 120
+        for x in range(-122, 123):
+            if abs(math.hypot(x, offset) - 120.0) <= 1.5:
+                points.add((x, y))
+    for x, y in sorted(points):
+        lines.append("B %d %d = %d" % (x, y, beside(x, y)))
+
+    pos, heading = e.malloc(8), e.malloc(8)
+
+    def step(x, y, angle, kase, tx, ty):           # (POINT *, double * holding the float heading, kase, tx, ty)
+        e.set_u32(pos, x)
+        e.set_u32(pos + 4, y)
+        e.wr(heading, struct.pack("<d", angle))
+        k = e.call(MASCOT_STEP, [pos, heading, kase, tx, ty])
+        bits = struct.unpack("<I", struct.pack("<f", struct.unpack("<d", e.rd(heading, 8))[0]))[0]
+        return (_s32(e.u32(pos)), _s32(e.u32(pos + 4)), bits, k)
+
+    angles = [f32(2 * math.pi * i / 12) for i in range(12)]
+    turns = (0, 5, -5, 19, -19, 20, -20, 21, -21, 45, 90, 135, 180, -90)          # degrees off its nose
+    ranges = (0, 19, 20, 21, 50, 119, 149, 150, 151, 400)                           # how far the target is
+    plans = [(place, angle, kase, turn, reach) for place in ((1000, 500), (-100, 300)) for angle in angles
+             for kase in (0, 1) for turn in turns for reach in ranges]
+    plans += [(place, angle, kase, turn, reach) for place in ((1000, 500), (-100, 300)) for angle in angles[::3]
+              for kase in (2, 3) for turn in (0, 20, 90, 180, -90) for reach in (20, 21, 150, 151, 400)]
+    for (x, y), angle, kase, turn, reach in plans:     # with case 2 or 3 what it did last decides the turn alone
+        bearing = angle + turn * math.pi / 180 + math.pi
+        tx, ty = x + int(round(reach * math.cos(bearing))), y + int(round(reach * math.sin(bearing)))
+        bits = struct.unpack("<I", struct.pack("<f", angle))[0]
+        out = step(x, y, angle, kase, tx, ty)
+        lines.append("T %d %d %08x %d %d %d = %d %d %08x %d" % ((x, y, bits, kase, tx, ty) + out))
+    return lines
+
+
+def mascot_unreached(coverage):
+    """(unreached, total): the listing's instructions in the timer procedure and its helpers that no
+    recorded flight ran, by address, and how many there are.  The listing is only read; without it (0, 0)."""
+    listing = ROOT / "tools" / "disasm" / "MASCOT.asm"
+    if not listing.exists():
+        return [], 0
+    unreached, total = [], 0
+    for line in listing.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = re.match(r"^0x([0-9a-f]{8}): (\S+)", line)
+        if not m or m.group(2) == "nop":              # alignment padding is no code
+            continue
+        va = int(m.group(1), 16)
+        if not MASCOT_TICK_CODE[0] <= va < MASCOT_TICK_CODE[1]:
+            continue
+        total += 1
+        if not any(begin <= va < begin + size for begin, size in coverage):
+            unreached.append(va)
+    return unreached, total
+
+
+def mascot_checks():
+    """What the original does about its start, its tray menu, the menu's entries and its exit - asserted,
+    as the remake follows it."""
+    o = mascot_mascot(0, 0, 1, (1920, 1080))
+    created = o.creation()
+    assert created[0] == ("CreateMutexA", [0, 1, "戦闘妖精雪風マスコット"]), created[0]
+    assert o.classes == [{"name": "mascot", "wndproc": o.WNDPROC, "style": 3}]            # CS_HREDRAW | CS_VREDRAW
+    window = next(a for name, a in created if name == "CreateWindowExA")
+    assert window == ["mascot", 0x80, -0x60000000, 1920, 0, 119, 117], window     # TOOLWINDOW, POPUP | VISIBLE, at the right edge
+    assert [name for name, _ in created[created.index(("CreateWindowExA", window)) + 1:]] == [
+        "ShowWindow", "UpdateWindow", "Shell_NotifyIconA"]
+    assert created[-1] == ("Shell_NotifyIconA", [0, o.windows[0]["hwnd"], 0, 7, o.WM_TRAY, "戦闘妖精雪風マスコット"])
+    assert o.frames() == MASCOT_FRAMES[0] and o.sectors() == MASCOT_SECTORS
+    assert (o.constant(0x40B200), o.constant(0x40B210), o.constant(0x40B228), o.constant(0x40B238)) == (3.0, 6.283185307179586,
+                                                                                                     120.0, 150.0)
+    assert (o.constant(0x40B240), o.constant(0x40B248), o.constant(0x40B250), o.constant(0x40B258)) == (
+        0.3490658503988659, 20.0, 256.0, 3.141592653589793)
+    for action in (0, 1):
+        o.e.set_u32(o.G_ACTION, action)
+        menu = o.tray_menu(at=(300, 200))
+        assert [name for name, _ in menu] == ["SetForegroundWindow", "LoadMenuA", "CheckMenuRadioItem",
+                                              "CheckMenuRadioItem", "GetSubMenu", "TrackPopupMenu"]
+        assert menu[1][1][1] == 122                                             # the menu resource
+        assert menu[2][1][1:] == [40002, 40003, 40002 + action, 8]              # MF_BYCOMMAND
+        assert menu[3][1][1:] == [40006, 40007, 40006, 8]
+        assert menu[5][1][2:4] == [300, 200] and menu[5][1][5] == o.hwnd        # at the cursor, for the window
+        assert o.tray_menu(at=(300, 200), mouse_message=0x0205) == []            # any other mouse message: nothing
+    # (40004 answers "nothing moves" - action 2 - but its menu has no such entry: with action 2 the tick goes
+    # for whatever its stack still held; the remake has no such state)
+    for menu_id, action in ((40003, 1), (40004, 2), (40002, 0)):
+        assert o.command(menu_id) == [] and o.e.u32(o.G_ACTION) == action
+    assert o.command(40001) == [("SendMessageA", [o.hwnd, 2, 0, 0])]            # EXIT: it destroys its own window
+    before = o.state()
+    o.command(40005)
+    assert o.state() == before and o.frames() == MASCOT_FRAMES[0]               # 40005 (no such entry): nothing
+    assert [o.rand() for _ in range(3)] == [41, 18467, 6334]                    # MSVC's rand(), seeded 1
+    o.command(40006)
+    assert o.frames() == MASCOT_FRAMES[0] and o.e.log == []                   # the airframe shown: nothing at all
+    o.command(40007)
+    assert o.frames() == MASCOT_FRAMES[1] and o.e.u32(o.G_TYPE) == 1
+    loads = [1 for name, _ in o.e.log if name == "LoadBitmapA"]
+    frees = [1 for name, _ in o.e.log if name == "DeleteObject"]
+    assert len(loads) == 24 and len(frees) == 24      # to Mave: 24 new frames, and all 24 old ones deleted
+    assert o.paint()[0].bmp == MASCOT_FRAMES[1][0]
+    o.command(40007)
+    assert o.e.log == []                                                   # the airframe shown: nothing at all
+    o.command(40006)
+    assert o.frames() == MASCOT_FRAMES[0]
+    loads = [1 for name, _ in o.e.log if name == "LoadBitmapA"]
+    frees = [1 for name, _ in o.e.log if name == "DeleteObject"]
+    # to the Super Sylph: the three single frames are loaded, deleted at once and loaded again (27 loads),
+    # and the three it had been showing are never deleted - the original leaked them; the remake does not
+    assert len(loads) == 27 and len(frees) == 24, (len(loads), len(frees))
+    assert o.paint()[0].bmp == MASCOT_FRAMES[0][0]
+    o.tick(cursor=(300, 700))
+    topmost = ("SetWindowPos", [o.hwnd, -1, 0, 0, 0, 0, 0x43])
+    assert topmost in o.events                                        # the first tick: top-most and shown, then the step
+    o.tick(cursor=(300, 700))
+    assert topmost not in o.events                                    # ... once only
+    gone = o.destroy()
+    assert gone[:3] == [("WritePrivateProfileStringA", ["mascot", "type", "0"]),            # what it last showed
+                        ("WritePrivateProfileStringA", ["mascot", "action", "0"]), ("KillTimer", [o.hwnd, 1])]
+    assert [name for name, _ in gone[3:]] == ["Shell_NotifyIconA", "ReleaseMutex", "CloseHandle", "PostQuitMessage"]
+    assert gone[3][1][0] == 2                                         # NIM_DELETE
+
+
+def mascot_frame_lines():
+    """-> lines: frame table, heading sectors, the frame painted per slot and the region cut per slot,
+    both airframes - and what the regions cover, asserted against the exported bitmaps."""
+    lines = []
+    for kind in (0, 1):
+        o = mascot_mascot(kind, 0, 1, (1920, 1080), regions=True)
+        frames = o.frames()
+        assert frames == MASCOT_FRAMES[kind], (kind, frames)
+        assert o.sectors() == MASCOT_SECTORS
+        for sector, (direction, bank) in enumerate(o.sectors()):
+            lines.append("S %d %d %d" % (sector, direction, bank))
+        for slot in range(24):
+            assert o.paint_slot(slot) == frames[slot], (kind, slot)
+            rects = o.region_rectangles(slot)
+            w, h, _bpp, _x, rows = bmp_colors.read_bmp(ROOT / "src" / "res" / "assets" / "mascot" / ("bmp%d.bmp" % frames[slot]))[:5]
+            assert (w, h) == o.SIZE
+            key = rows[0][0]
+            assert key == (255, 0, 255), (kind, slot, key)
+            covered = set()
+            for x0, y0, x1, y1 in rects:
+                # one row each; the first is the builder's quirk of starting with a zero-width rectangle at the origin
+                assert 0 <= x0 <= x1 <= w and 0 <= y0 < h and y1 == y0 + 1, (kind, slot, x0, y0, x1, y1)
+                covered.update((x, y0) for x in range(x0, x1))
+            assert rects[0] == (0, 0, 0, 1), (kind, slot, rects[0])
+            shown = {(x, y) for y in range(h) for x in range(w) if rows[y][x] != key}
+            assert covered == shown, (kind, slot, len(covered), len(shown))     # the region is every non-key pixel
+            lines.append("F %d %d %d" % (kind, slot, frames[slot]))
+            lines.append("R %d %d %d %s" % (kind, slot, len(rects), " ".join("%d,%d,%d,%d" % r for r in rects)))
+    return lines
+
+
+def mascot_tick_lines():
+    """-> lines: the recorded flights, and what of the timer procedure they ran."""
+    flights = [(name, seed, mascot_flight(name, kind, action, seed, screen,
+                                          lambda o, rng, screen: take(count, inputs(o, rng, screen)), commands, folder))
+               for name, kind, action, seed, screen, count, inputs, commands, folder in MASCOT_FLIGHTS]
+    flights.append(mascot_hover_flight())
+    flights.append(mascot_long_haul_flight())
+    lines, coverage = [], set()
+    for name, seed, (flight, o) in flights:
+        s = o.state()
+        gone = o.destroy()
+        assert gone[:2] == [("WritePrivateProfileStringA", ["mascot", "type", str(s["type"])]),
+                            ("WritePrivateProfileStringA", ["mascot", "action", str(s["action"])])]   # what it last showed
+        coverage |= o.executed
+        lines += flight
+        print("  flight %-13s seed %d, %4d ticks" % (name, seed, len(flight)))
+    unreached, total = mascot_unreached(coverage)
+    lines.insert(0, "# coverage: of the timer procedure's %d instructions (0x401000..0x401e5f) these flights ran %d; "
+                    "never run: %s" % (total, total - len(unreached), " ".join("0x%x" % va for va in unreached) or "none"))
+    return lines
+
+
+def write_mascot():
+    write("mascot_frames.txt", [
+        "Golden vectors of the original MASCOT.EXE, recorded through tools/emu.py (its window procedure",
+        "interpreted by Unicorn over a handle-level GDI model).",
+        "S sector dir bank          the frame shown (direction + 8 * bank = slot) for a heading in that 30-degree sector",
+        "F kind slot id             the bitmap WM_CREATE loads for slot `slot`: kind 0 = the Super Sylph, 1 = Mave",
+        "R kind slot n x0,y0,x1,y1  the region cut for that slot: one rectangle a pixel row high per run of",
+        "                           pixels that are not the key colour (255,0,255); exactly the non-key pixels",
+        "                           (asserted against the exported bitmap with every recording)",
+        "Asserted with every recording: WM_PAINT blits bitmap F[kind][dir + 8*bank] at (0,0), 119x117, SRCCOPY.",
+    ], mascot_frame_lines())
+    write("mascot_ticks.txt", [
+        "Golden vectors of the original MASCOT.EXE's flight, recorded through tools/emu.py (its WM_TIMER code",
+        "interpreted by Unicorn over a handle-level GDI model, MSVC control word 0x27F; its own rand()).",
+        "C name kind action seed sw sh   a flight starts: a new mascot with [mascot] type = kind (0 Super Sylph,",
+        "                                1 Mave), action = action (0 goes for the mouse, 1 for the foreground",
+        "                                window), srand(time()) with time() answering `seed`, on a sw x sh screen:",
+        "                                at (sw, 0), heading 0, every other global 0",
+        "M x y = ...                     a tick with the mouse at x, y",
+        "W fg tray = ...                 a tick with the foreground window fg - a RECT l,t,r,b, \"self\" (the",
+        "                                mascot's own window) or \"-\" (none) - and the task bar tray - a RECT or",
+        "                                \"-\" (none); the mouse stays where it was.  Never both none at once: with",
+        "                                no rectangle to be had the original went for a leftover of its stack",
+        "K id region                     a tray menu entry before the tick: 40001 exit, 40002 mouse, 40003 window,",
+        "                                40006 Super Sylph, 40007 Mave, or one it does not know (nothing happens);",
+        "                                region = the slot whose region the entry cut the window to at once (- = it",
+        "                                did not; an entry that switches the airframe redraws the window)",
+        "After \"=\": x y dir bank angle state count patience mode side tx ty dx dy case moves region frame rand",
+        "   (x, y) the window's place; dir + 8*bank the slot of the frame shown; angle the bits of the heading's",
+        "   float; state 0 = hunting, 1 = at its prey; count the ticks its prey kept still (5 a tick); patience",
+        "   the ticks it has been flying at its exit point; mode / side the pattern it is in; (tx, ty) the prey",
+        "   it caught; (dx, dy) where it is flying; case what the step towards it came to; moves how many",
+        "   SetWindowPos calls placed the window; region the slot whose region it was cut to (- = none);",
+        "   frame the bitmap it paints afterwards; rand the seed its rand() is left with (hex): so every",
+        "   random number it drew is checked too.",
+    ], mascot_tick_lines())
+    write("mascot_steps.txt", [
+        "Golden vectors of the original MASCOT.EXE's arithmetic, recorded through tools/emu.py: its three",
+        "helpers called directly - as its timer procedure calls them (cdecl, MSVC control word 0x27F) -",
+        "around their boundaries, where no recorded flight arrives by chance.",
+        "N x0 y0 x1 y1 r = 0|1       its \"is (x0, y0) within r of (x1, y1)\": the distance test, its radius off by one",
+        "B x y = 0|1                 its test of whether a target (x ahead of the plane, y to its right) makes",
+        "                            it turn one way (1) or the other (0)",
+        "T x y angle kase tx ty = x' y' angle' k",
+        "                            one step from (x, y) with the heading `angle` (the bits of its float,",
+        "                            radians) towards (tx, ty), `kase` being what the step before came to:",
+        "                            where it is afterwards, its heading, and what the step came to",
+        "                            (0 = too close, 1 = onwards, 2 / 3 = a banking turn).  The targets lie",
+        "                            at set distances and angles off its nose.",
+    ], mascot_step_lines())
+    mascot_checks()
+
+
 def main():
     crosscheck()
     wanted = sys.argv[1:]
@@ -1163,6 +1647,8 @@ def main():
         write_calculator_keys()
     if not wanted or "photostand" in wanted:
         write_photostand()
+    if not wanted or "mascot" in wanted:
+        write_mascot()
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 import pefile
-from unicorn import Uc, UcError, UC_ARCH_X86, UC_MODE_32, UC_HOOK_CODE, UC_HOOK_MEM_UNMAPPED, UC_HOOK_INTR
+from unicorn import Uc, UcError, UC_ARCH_X86, UC_MODE_32, UC_HOOK_BLOCK, UC_HOOK_CODE, UC_HOOK_MEM_UNMAPPED, UC_HOOK_INTR
 from unicorn.x86_const import UC_X86_REG_ESP, UC_X86_REG_EBP, UC_X86_REG_EIP, UC_X86_REG_EAX, UC_X86_REG_FPCW
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1151,6 +1151,324 @@ class PhotoStandOracle:
     def destroy(self):
         """WM_DESTROY: settings saved, objects deleted, tray icon removed, quit posted; -> [event]."""
         self.message(WM_DESTROY, 0, 0)
+        return list(self.events)
+
+
+class MascotOracle:
+    """The original MASCOT window procedure and its 33 ms timer tick, interpreted over the handle-level
+    GDI model.
+
+    The mascot is one shaped 119 x 117 window - a fighter seen from above, one of two airframes, 24
+    frames each (three banks of the frame table per direction) - that flies over the desktop: with
+    'action' 0 it goes for the mouse cursor, with 'action' 1 for the foreground window.  Every tick()
+    sets what the desktop answers during it and runs WM_TIMER, returning where the window went, which
+    frame it shows, and every global the tick left behind.
+
+    Its random numbers come from its own CRT (srand(time(0)) at creation): `seed` is what time()
+    answers here.  The window regions are cut from the colour key with one GetPixel per pixel
+    (REGION_BUILDER); they are not part of a recorded tick, so by default the builder is skipped - with
+    regions=True it runs for real over the exported bitmaps and every region it builds is kept as the
+    rectangles it was made of (region_rectangles()).
+
+    `executed` collects the blocks of the mascot's own code (0x401000..0x4022ff) that every message ran,
+    for a coverage report of what the recorded scenarios reach.
+    """
+
+    WNDPROC, TICK, REGION_BUILDER = 0x402190, 0x401000, 0x401E60
+    TIME, SRAND, RAND = 0x402D5B, 0x402AC0, 0x402ACA                # its statically linked CRT's
+    SECTORS = 0x40B1A0                 # 12 sectors of the heading -> (direction, bank) of the frame shown
+    G_X, G_Y = 0x40FC60, 0x40FC64      # the window's place
+    G_REGIONS = 0x40FC68               # 24 region handles [bank][direction]
+    G_DIR, G_SUB = 0x40FCC8, 0x40FCCC  # the frame shown: direction 0..7, bank 0..2
+    G_ANGLE = 0x40FCD8                 # float: the heading
+    G_DX, G_DY = 0x40FCDC, 0x40FCE0    # its target
+    G_TYPE, G_ACTION = 0x40FCE4, 0x40FCE8
+    G_COUNT, G_STATE, G_TX, G_TY, G_PATIENCE = 0x40FCEC, 0x40FCF0, 0x40FCF4, 0x40FCF8, 0x40FCFC
+    G_MODE, G_SIDE, G_CASE = 0x40FD04, 0x40FD00, 0x40FD08
+    G_BITMAPS = 0x40FE10               # 24 bitmap handles [bank][direction]
+    G_RAND = 0x40D084                  # its CRT's rand() seed
+    SIZE = (119, 117)
+    WM_TRAY, EXIT, MOUSE, WINDOW, SYLPH, MAVEN = 0x8064, 40001, 40002, 40003, 40006, 40007
+    RT_RGN_COPY = 5
+
+    def __init__(self, ini=None, screen=(1920, 1080), folder="C:\\GAME\\", seed=0, regions=False):
+        self.e = PeEmu("MASCOT/MASCOT.EXE")
+        self.hwnd, self.inst, self.paint_dc = 0x100, 0x400000, 0x777
+        self.foreground, self.desktop, self.tray = 0x200, 0x300, 0x400
+        self.screen, self.folder, self.ini = screen, folder, dict(ini or {})
+        self.cursor, self.rects = (960, 540), {self.desktop: (0, 0) + screen, self.tray: (0, screen[1] - 40) + screen}
+        self.windows, self.events, self.classes = [], [], []
+        self.has_tray = True
+        self.executed = set()                   # (address, size) of every block of its own code the ticks ran
+        self.uc_hook = self.e.uc.hook_add(UC_HOOK_BLOCK, self._on_block, begin=0x401000, end=0x4022FF)
+        self.copied, self.region_rects = {}, {}  # compatible bitmap -> the bitmap copied into it; region -> its rectangles
+        self.pixels = {}                           # bitmap -> (r, g, b) rows, with regions=True
+        self.gdi = GdiModel(self.e, lambda res_id: bitmap_size(self.e.pe, res_id))
+        self.e.on_api = self.api
+        self.e.hook_function(self.TIME, "time", 1, lambda a: seed)
+        if regions:
+            self.gdi.size_of = lambda res_id: self.SIZE if self._load_pixels(res_id) else None
+        else:
+            def skip_region(args):                                     # (hwnd, dc, w, h, HRGN *): a region of nothing
+                self.e.set_u32(args[4], self.e.new_handle())
+                return 0
+            self.e.hook_function(self.REGION_BUILDER, "MakeRegion", 5, skip_region)
+        self.message(WM_CREATE, self.inst)
+        s = self.state()
+        self.rects[self.hwnd] = (s["x"], s["y"], s["x"] + self.SIZE[0], s["y"] + self.SIZE[1])
+
+    def _on_block(self, _uc, address, size, _):
+        self.executed.add((address, size))
+
+    def _load_pixels(self, res_id):
+        if res_id not in self.pixels:
+            path = ROOT / "src" / "res" / "assets" / "mascot" / ("bmp%d.bmp" % res_id)
+            if not path.exists():
+                return None
+            sys.path.insert(0, str(ROOT / "tools"))
+            from bmp_colors import read_bmp
+            self.pixels[res_id] = read_bmp(path)[4]
+        return True
+
+    def api(self, name, a):
+        e = self.e
+        if name == "HeapAlloc":                                       # the CRT behind the region builder's malloc()
+            return e.malloc(a[2])
+        if name == "GetWindowLongA":
+            return self.inst if a[1] == 0xFFFFFFFA else 0            # GWL_HINSTANCE
+        if name == "wsprintfA":                                      # cdecl: (dest, format, ...)
+            esp = e.stub_esp
+            text, at, out = e.cstr(e.u32(esp + 8)).decode("cp932"), 12, ""
+            i = 0
+            while i < len(text):
+                if text[i] == "%" and i + 1 < len(text) and text[i + 1] in "ds":
+                    out += str(_s32(e.u32(esp + at))) if text[i + 1] == "d" else e.cstr(e.u32(esp + at)).decode("cp932")
+                    at += 4
+                    i += 2
+                else:
+                    out += text[i]
+                    i += 1
+            e.wr(e.u32(esp + 4), out.encode("cp932") + b"\0")
+            return len(out)
+        if name == "GetCurrentDirectoryA":
+            data = self.folder.encode("cp932")
+            e.wr(a[1], data + b"\0")
+            return len(data)
+        if name == "GetPrivateProfileIntA":
+            key = (e.cstr(a[0]).decode("cp932"), e.cstr(a[1]).decode("cp932"))
+            self.events.append((name, [key[0], key[1], _s32(a[2]), e.cstr(a[3], 270).decode("cp932")]))
+            return int(self.ini[key]) if key in self.ini else _s32(a[2])
+        if name == "WritePrivateProfileStringA":
+            self.events.append((name, [e.cstr(v).decode("cp932", "replace") if v else None for v in a[:3]]))
+            return 1
+        if name == "GetSystemMetrics":
+            return self.screen[a[0]] if 0 <= a[0] < 2 else 0
+        if name == "GetCursorPos":
+            e.wr(a[0], struct.pack("<ii", *self.cursor))
+            return 1
+        if name == "GetForegroundWindow":
+            return self.foreground
+        if name == "GetDesktopWindow":
+            return self.desktop
+        if name == "GetLastError":
+            return 0                                                  # the mutex is new: never ERROR_ALREADY_EXISTS
+        if name == "FindWindowA":                                     # (class, name)
+            return self.tray if self.has_tray and e.cstr(a[0]) == b"Shell_TrayWnd" else 0
+        if name == "GetWindowRect":
+            rect = self.rects.get(a[0])
+            if rect is None:
+                return 0
+            e.wr(a[1], struct.pack("<4i", *rect))
+            return 1
+        if name == "BeginPaint":
+            e.wr(a[1], struct.pack("<I", self.paint_dc))            # ps.hdc
+            return self.paint_dc
+        if name == "CreateWindowExA":
+            win = {"class": e.cstr(a[1], 64).decode("ascii", "replace"), "text": e.cstr(a[2], 64).decode("cp932", "replace"),
+                   "style": a[3], "ex_style": a[0], "x": _s32(a[4]), "y": _s32(a[5]), "w": _s32(a[6]), "h": _s32(a[7])}
+            win["hwnd"] = e.new_handle()
+            self.windows.append(win)
+            self.events.append(("CreateWindowExA", [win["class"], _s32(a[0]), _s32(a[3]), win["x"], win["y"], win["w"], win["h"]]))
+            return win["hwnd"]
+        if name == "RegisterClassExA":
+            wc = a[0]                                                 # WNDCLASSEXA: style +4, wndproc +8, name +40
+            self.classes.append({"name": e.cstr(e.u32(wc + 40)).decode("ascii", "replace"), "wndproc": e.u32(wc + 8),
+                                 "style": e.u32(wc + 4)})
+            return 1
+        if name == "Shell_NotifyIconA":
+            nid = a[1]
+            self.events.append((name, [_s32(a[0]), e.u32(nid + 4), e.u32(nid + 8), e.u32(nid + 12), e.u32(nid + 16),
+                                       e.cstr(nid + 24, 128).decode("cp932", "replace")]))
+            return 1
+        if name == "LoadMenuA":
+            self.events.append((name, [_s32(v) for v in a]))
+            return e.new_handle()
+        if name == "SetWindowPos":
+            self.events.append((name, [_s32(v) for v in a]))
+            return 1
+        if name == "CombineRgn":                                      # (dest, src1, src2, mode)
+            self.events.append((name, [_s32(v) for v in a]))
+            if a[3] == self.RT_RGN_COPY:                               # dest becomes a copy of src1
+                self.region_rects[a[0]] = list(self.region_rects.get(a[1], []))
+            return 0                                                   # SIMPLEREGION is as good as any
+        if name in ("CheckMenuRadioItem", "TrackPopupMenu", "SendMessageA", "InvalidateRect", "KillTimer", "SetTimer",
+                    "SetForegroundWindow", "ReleaseMutex", "CloseHandle", "PostQuitMessage", "ShowWindow", "GetSubMenu",
+                    "UpdateWindow"):
+            self.events.append((name, [_s32(v) for v in a]))
+            return 1
+        if name == "CreateMutexA":
+            self.events.append((name, [a[0], a[1], e.cstr(a[2], 64).decode("cp932", "replace") if a[2] else None]))
+            return e.new_handle()
+        if name == "GetMessageA":
+            return 0                                                  # WM_QUIT at once: no message is ever delivered
+        if name in ("LoadIconA", "LoadCursorA", "CreateRectRgn"):
+            return e.new_handle()
+        if name == "CreateCompatibleBitmap":
+            handle = e.new_handle()
+            self.copied[handle] = None                                # empty until something is blitted into it
+            return handle
+        if name == "BitBlt":
+            blit = Blit(a[1], a[2], a[3], a[4], self.gdi.bitmap_of(a[5]), a[6], a[7], a[8])
+            self.gdi.record(blit)
+            dest = self.gdi.selected.get(a[0])
+            if dest in self.copied and a[8] == 0xCC0020 and a[1] == 0 and a[2] == 0:
+                self.copied[dest] = blit.bmp                 # the region builder's copy of a frame
+            return 1
+        if name == "GetPixel":                                        # COLORREF 0x00BBGGRR of what the DC shows
+            handle = self.gdi.selected.get(a[0])
+            res_id = handle - 0x10000 if handle is not None and handle >= 0x10000 else self.copied.get(handle)
+            rows = self.pixels.get(res_id)
+            if rows is None or not (0 <= a[1] < self.SIZE[0] and 0 <= a[2] < self.SIZE[1]):
+                return 0
+            r, g, b = rows[a[2]][a[1]]
+            return (b << 16) | (g << 8) | r
+        if name == "SetWindowRgn":                                    # (hwnd, region, redraw): the window takes the region
+            self.events.append((name, [_s32(v) for v in a]))
+            return 1
+        if name == "CreatePolyPolygonRgn":                            # (points, counts, polygons, fill mode)
+            # the builder's polygons are (x0,y0) (x1,y0) (x1,y1) (x0,y1): rectangles kept as (x0, y0, x1, y1)
+            rects = [(p[0][0], p[0][1], p[2][0], p[2][1])
+                     for p in (e.points(a[0] + 32 * i, 4) for i in range(a[2]))]
+            handle = e.new_handle()
+            self.region_rects[handle] = rects
+            return handle
+        if name == "DefWindowProcA":
+            return 1                                                  # WM_NCHITTEST of a plain popup: HTCLIENT
+        return self.gdi.api(name, a)
+
+    def message(self, msg, wparam=0, lparam=0):
+        self.gdi.blits, self.events = [], []
+        self.e.call(self.WNDPROC, [self.hwnd, msg, wparam, lparam])
+        assert self.e.balanced(), (msg, self.e.log[-3:])
+        return list(self.gdi.blits)
+
+    # ------------------------------------------------------------------ what it keeps
+    def frames(self):
+        """The 24 frames of the airframe shown, by resource id, by slot = direction + bank * 8 (None
+        where none was loaded)."""
+        return [self.e.u32(self.G_BITMAPS + 4 * slot) - 0x10000 or None for slot in range(24)]
+
+    def sectors(self):
+        """[(direction, bank)] for each of the twelve 30-degree sectors of the heading."""
+        return [struct.unpack("<ii", self.e.rd(self.SECTORS + 8 * i, 8)) for i in range(12)]
+
+    def constant(self, va):
+        """The double the original keeps at `va`."""
+        return struct.unpack("<d", self.e.rd(va, 8))[0]
+
+    def state(self):
+        """Every global of the flight, as the last tick left it (the heading as its float's bits)."""
+        e = self.e
+
+        def i32(va):
+            return _s32(e.u32(va))
+        return {"x": i32(self.G_X), "y": i32(self.G_Y), "dir": i32(self.G_DIR), "bank": i32(self.G_SUB),
+                "angle": e.u32(self.G_ANGLE), "dx": i32(self.G_DX), "dy": i32(self.G_DY), "type": e.u32(self.G_TYPE),
+                "action": e.u32(self.G_ACTION), "count": i32(self.G_COUNT), "state": i32(self.G_STATE),
+                "tx": i32(self.G_TX), "ty": i32(self.G_TY), "patience": i32(self.G_PATIENCE),
+                "mode": i32(self.G_MODE), "side": i32(self.G_SIDE), "case": i32(self.G_CASE),
+                "rand": e.u32(self.G_RAND)}
+
+    def rand(self):
+        """The next number of its own rand(), which runs here in the emulator."""
+        return self.e.call(self.RAND) & 0xFFFFFFFF
+
+    # ------------------------------------------------------------------ what it does
+    def tick(self, cursor=None, foreground=False, tray=False):
+        """One WM_TIMER.  What the desktop answers during it: the mouse at `cursor` (None = where it was);
+        the foreground window - `foreground` = None (there is none), "self" (the mascot's own window is),
+        or the RECT it covers; the task bar - `tray` = None (FindWindow finds none) or its RECT; False for
+        either = as the tick before.  -> state() plus "moves" (how many SetWindowPos calls placed the
+        window) and "region" (the slot whose region it was cut to; None = it kept its shape)."""
+        if cursor is not None:
+            self.cursor = cursor
+        if foreground is not False:
+            self.foreground = 0 if foreground is None else (self.hwnd if foreground == "self" else 0x200)
+            if isinstance(foreground, tuple):
+                self.rects[0x200] = foreground
+        if tray is not False:
+            self.has_tray = tray is not None
+            if tray is not None:
+                self.rects[self.tray] = tray
+        self.message(WM_TIMER, 1, 0)
+        out = self.state()
+        out["moves"] = sum(1 for name, a in self.events if name == "SetWindowPos" and a[6] & 1 and not a[6] & 2)
+        out["region"] = self._cut_to(self.events)
+        self.rects[self.hwnd] = (out["x"], out["y"], out["x"] + self.SIZE[0], out["y"] + self.SIZE[1])   # its own rect
+        return out
+
+    def _cut_to(self, events):
+        """Which slot's region of the original's table (as it stands now: the airframe entries rebuild it)
+        the CombineRgn of these events cut the window to; None = none."""
+        slots = {self.e.u32(self.G_REGIONS + 4 * slot): slot for slot in range(24)}
+        for name, a in events:
+            if name == "CombineRgn":
+                return slots.get(a[1])
+        return None
+
+    def region_rectangles(self, slot):
+        """With regions=True: the rectangles the original cut the region of slot `slot` from - one per run
+        of non-key pixels in a row - as (x0, y0, x1, y1)."""
+        return list(self.region_rects.get(self.e.u32(self.G_REGIONS + 4 * slot), ()))
+
+    def paint(self):
+        """One WM_PAINT; -> [Blit]: the frame shown, at (0, 0) off its bitmap."""
+        return self.message(WM_PAINT)
+
+    def paint_slot(self, slot):
+        """One WM_PAINT with the flight showing slot `slot` (direction + bank * 8): as only the flight
+        itself ever sets those two globals, this is the WM_PAINT it would run then; -> the bitmap blitted."""
+        self.e.set_u32(self.G_DIR, slot & 7)
+        self.e.set_u32(self.G_SUB, slot // 8)
+        return self.paint()[0].bmp
+
+    def command(self, menu_id):
+        """One WM_COMMAND of the tray menu; -> [event]."""
+        self.message(WM_COMMAND, menu_id, 0)
+        return list(self.events)
+
+    def command_shape(self, menu_id):
+        """One WM_COMMAND of the tray menu; -> the slot whose region it cut the window to at once (an
+        airframe entry that switches the airframe does; None = it left its shape alone)."""
+        return self._cut_to(self.command(menu_id))
+
+    def tray_menu(self, at=(300, 200), mouse_message=0x0204):
+        """The tray icon's callback (lParam = the mouse message) with the mouse at `at`; -> [event]."""
+        self.cursor = at
+        self.message(self.WM_TRAY, 1, mouse_message)
+        return list(self.events)
+
+    def destroy(self):
+        """WM_DESTROY: settings saved, the frames deleted, timer killed, tray icon removed, quit posted."""
+        self.message(WM_DESTROY, 0, 0)
+        return list(self.events)
+
+    def creation(self):
+        """WinMain up to its first GetMessage (answered at once with WM_QUIT): the mutex, the window
+        class, the window, its tray icon; -> [event].  No message is delivered meanwhile."""
+        self.events = []
+        self.e.call(0x402020, [self.inst, 0, self.e.malloc(16), 1])
+        assert self.e.balanced(), self.e.log[-3:]
         return list(self.events)
 
 

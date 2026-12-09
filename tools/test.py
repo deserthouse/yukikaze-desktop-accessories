@@ -148,6 +148,20 @@ def test_golden_photostand():
     return ("PASS" if rc == 0 else "FAIL"), out
 
 
+def test_golden_mascot():
+    """The mascot's flight against the vectors recorded from MASCOT.EXE: the frame of every heading sector
+    and slot, twelve flights tick for tick - every global bit for bit, and what each tick did to its
+    window - and its three helpers called directly around their boundaries."""
+    bin_dir, inc_dir, env = toolchain_env()
+    built = console_exe(bin_dir, env, "mascot_golden_runner",
+                        ["tests/mascot_golden_runner.cpp", "src/accessories/mascot_model.cpp"])
+    if isinstance(built, tuple):
+        return "FAIL", built[1]
+    rc, out = run([str(built)] + [str(ROOT / "tests" / "golden" / name) for name in
+                                  ("mascot_frames.txt", "mascot_ticks.txt", "mascot_steps.txt")], env)
+    return ("PASS" if rc == 0 else "FAIL"), out
+
+
 def test_gdi_out_of_bounds():
     """What the photo stands' reference frames assume of GDI (a blit past its source bitmap leaves the
     destination alone there) is measured, not assumed."""
@@ -195,7 +209,7 @@ def test_image_files():
 TESTS = [("emu.selftest", test_emu_selftest), ("golden.analog_hands", test_golden_analog),
          ("golden.digital_frames", test_golden_digital), ("golden.calendar", test_golden_calendar),
          ("golden.calculator", test_golden_calculator), ("golden.photostand", test_golden_photostand),
-         ("gdi.oob", test_gdi_out_of_bounds), ("image.formats", test_image_files),
+         ("golden.mascot", test_golden_mascot), ("gdi.oob", test_gdi_out_of_bounds), ("image.formats", test_image_files),
          ("memo.store", test_memo_store),
          ("i18n.detect", test_i18n_detect)]
 
