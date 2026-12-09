@@ -192,6 +192,58 @@ def test_mail_protocols():
     return ("PASS" if rc == 0 else "FAIL"), out
 
 
+def test_mail_wire():
+    """The mail checker's way to its server - SChannel's TLS (1.3 and 1.2), STARTTLS, POP3 and IMAP over
+    real sockets, the timeouts, a client certificate asked for and demanded, the Credential Manager
+    (src/app/tls.*, credstore.*, accessories/mailcheck_wire.*) - against a server of the tests' own on
+    127.0.0.1 (tests/mail_server.py), whose certificate the system's store does not know: the system's
+    refusal of it is the positive control of everything else in here, and the tests go on through a
+    judge of their own, as the program never would.  One credential is written under a name of the
+    test's own, and removed again."""
+    bin_dir, inc_dir, env = toolchain_env()
+    built = console_exe(bin_dir, env, "mail_wire_runner",
+                        ["tests/mail_wire_runner.cpp", "src/app/tls.cpp", "src/app/credstore.cpp",
+                         "src/accessories/mailcheck_wire.cpp", "src/accessories/mailcheck_proto.cpp"],
+                        libs=["-lws2_32", "-lsecur32", "-lcrypt32"])
+    if isinstance(built, tuple):
+        return "FAIL", built[1]
+    folder = OUT / "mail_server"
+    server = subprocess.Popen([sys.executable, "-I", "-X", "utf8", str(ROOT / "tests" / "mail_server.py"), str(folder)],
+                              cwd=str(ROOT), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT)
+    try:
+        ready = server.stdout.readline().decode("utf-8", "replace").strip()
+        if not ready.startswith("READY "):
+            rest = server.stdout.read().decode("utf-8", "replace")
+            return "FAIL", "the tests' mail server did not come up:\n" + (ready + "\n" + rest).strip()[-1500:]
+        rc, out = run([str(built), str(folder)] + ready.split()[1:], env)
+    finally:
+        server.stdin.close()
+        try:
+            server.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            server.kill()
+    return ("PASS" if rc == 0 else "FAIL"), out
+
+
+def test_mail_public():
+    """The same client against public mail servers, read only: TLS 1.3 on their real certificates and a
+    real STARTTLS - the greeting, never an account.  A server this network cannot reach is skipped; a
+    certificate refused, or a greeting not read, is a failure."""
+    bin_dir, inc_dir, env = toolchain_env()
+    built = console_exe(bin_dir, env, "mail_wire_runner",
+                        ["tests/mail_wire_runner.cpp", "src/app/tls.cpp", "src/app/credstore.cpp",
+                         "src/accessories/mailcheck_wire.cpp", "src/accessories/mailcheck_proto.cpp"],
+                        libs=["-lws2_32", "-lsecur32", "-lcrypt32"])
+    if isinstance(built, tuple):
+        return "FAIL", built[1]
+    rc, out = run([str(built), "--public"], env)
+    summary = out.splitlines()[-1] if out.splitlines() else ""
+    if rc == 0 and ", 0 reached," in summary:
+        return "SKIP", out
+    return ("PASS" if rc == 0 else "FAIL"), out
+
+
 def test_gdi_out_of_bounds():
     """What the photo stands' reference frames assume of GDI (a blit past its source bitmap leaves the
     destination alone there) is measured, not assumed."""
@@ -240,7 +292,7 @@ TESTS = [("emu.selftest", test_emu_selftest), ("golden.analog_hands", test_golde
          ("golden.digital_frames", test_golden_digital), ("golden.calendar", test_golden_calendar),
          ("golden.calculator", test_golden_calculator), ("golden.photostand", test_golden_photostand),
          ("golden.mascot", test_golden_mascot), ("golden.mailcheck", test_golden_mailcheck),
-         ("mail.protocols", test_mail_protocols),
+         ("mail.protocols", test_mail_protocols), ("mail.wire", test_mail_wire), ("mail.public", test_mail_public),
          ("gdi.oob", test_gdi_out_of_bounds), ("image.formats", test_image_files),
          ("memo.store", test_memo_store),
          ("i18n.detect", test_i18n_detect)]

@@ -6,7 +6,7 @@
 
 《戦闘妖精雪風デスクトップアクセサリー》(2003) 的方案 B 原生重制：框架、构建、测试台与头六个模块
 （指针时钟 ×4、数字时钟 ×4、日历 ×2 含备忘便笺、计算器 ×2、相架 ×2、吉祥物）已实现并通过自测（真实桌面
-抽检未做）；其余 2 个配件待做（邮件检查器、启动器）。
+抽检未做）；邮件检查器进行中（模型、协议、TLS 传输三层已提交并自测，窗口部分未做）；启动器待做。
 
 ## 已拍板的决定
 
@@ -15,6 +15,7 @@
 | 路线 | 方案 B：Win32 C/C++ 全量重写，素材 100% 复用原版 | 用户 2026-12-09 拍板 |
 | 多语言 | 日 / 简中 / 英，单 EXE，文案进生成的 UTF-16 表（无 .mui） | 用户要求"至少中英" |
 | MAILCHECK | SChannel：POP3S 995 / IMAPS 993 / STARTTLS，凭据走凭据库，非阻塞线程 | 用户要求"现代 TLS"。调研（2026-12-09）：微软文档 `SCH_CREDENTIALS` / `InitializeSecurityContext (Schannel)` / SCHANNEL_CRED 的吊销标志说明，以及 curl 的 SChannel 后端 `lib/vtls/schannel.c`——`SCH_CREDENTIALS` 才能用 TLS 1.3（要求 Win10 1809+，文档建议协议集交给系统默认）；不设 `SCH_CRED_MANUAL_CRED_VALIDATION` 时系统自己校验证书链，并拿目标名比对证书；curl 另设 `SCH_CRED_NO_DEFAULT_CREDS`（不自动送客户端证书）与 `SCH_USE_STRONG_CRYPTO`，吊销检查默认硬失败、可选"尽力而为" |
+| 邮件检查器的传输细节 | 证书由系统存储校验（链、主机名、时间），吊销"排除根、查不到不失败"；不送客户端证书（索要时照常握手，强要时明确报错）；POP3 与 IMAP 各支持直连 TLS 与 STARTTLS；不做 OAuth2 / XOAUTH2（Gmail、Outlook 这类要用"应用专用密码"）；不走代理 | 用户只要求"现代 TLS"，这些是配套取舍，交付时须向用户交代。`hRootStore` 对客户端无效（微软文档原文）；客户端证书与 OAuth2 是另一类功能，没有需求就不做 |
 | 工具链 | 仅用本机现有 CodeBlocks MinGW GCC 4.9.2 (32 位)，经 8.3 短路径 | `tools/build.py --probe` 45 项通过 |
 | 原版行为 | 不原生运行原版；用 Unicorn 解释执行 + API 打桩录制（`tools/emu.py`） | 原生运行未获授权 |
 | 原版美术里的英文 | 日 / 英界面保留原版位图；简中界面另出两张位图：星期栏「日一二三四五六」、月牌「1月…12月」（`tools/localize_calendar.py`，id + 200） | 2003 版对日本用户也是英文；用户要求中文界面 |
@@ -41,7 +42,11 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
  │                  calendar_model(无窗口的月历模型) + calendar_art(id 映射，含简中) + calendar(月历窗口) +
  │                  calendar_memo(存取/导入) + calendar_memo_window(便笺)；calculator_model(布局/绘制计划/键盘/
  │                  运算，无窗口) + calculator(计算器窗口)；photostand_model(边框几何/绘制计划/图片位置，无窗口) +
- │                  photostand(相架窗口)；mascot_model(飞行模型，无窗口) + mascot(吉祥物窗口)；其余待做
+ │                  photostand(相架窗口)；mascot_model(飞行模型，无窗口) + mascot(吉祥物窗口)；
+ │                  mailcheck_model(飞行动画 / 定时决定 / 间隔编辑 / 旧 mailsave.dat 解码，无窗口) +
+ │                  mailcheck_proto(POP3 / IMAP / STARTTLS 会话，无套接字无窗口) + mailcheck_wire(套接字、TLS、
+ │                  凭据库调用)；app/tls(SChannel 客户端流，手写声明在 sspi_ext.h) + app/credstore(凭据库)；邮件检查器的
+ │                  窗口与启动器待做
  ├─ src/i18n/       strings_{ja,zh,en}.txt -> gen_strings.py -> strings_gen.*（不入库）
  └─ src/res/        manifest(PerMonitorV2, comctl32 v6) · yukikaze.rc · 导出素材(不入库，构建时现导)
 ```
@@ -58,7 +63,7 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
 | 计算器 ×2 | CALCULATOR/CALCULATOR1–2.EXE | ✅ | ✅ `golden.calculator`：2 布局、48 键、98 键盘键、148 绘制计划、11632 个按键序列、5628 个数值格式，17508 项 0 不符（阳性对照 8/8）；`calc_exact` 573 帧 0 像素差，其中 560 个按键步与原版自己的处理一致 | ✅ 3 缩放 / 按住的键 / 启动画面 / 三语同一帧 / 菜单三语 | ⏸ 未做 |
 | 相架 ×2 | PHOTOSTAND/PHOTOSTAND1–2.EXE | ✅ | ✅ `golden.photostand`：2 布局、6 牌矩形、12 副面貌、6 个无图绘制计划、78 个带图计划、24 个命中测试，206 项 0 不符（阳性对照 7/7）；`gdi.oob` 实测 GDI 越界行为；`image.formats`：10 张自制测试图 + 6 张 GDI+ 写的图，138 项 0 失败（BMP / PNG / JPEG、缩到 1/2 与 1/4、8 种 EXIF 朝向、透明 PNG、BMP 的 alpha 被忽略、非图片被拒、拒绝放大；与 GDI+ 自己解码的结果对照；阳性对照 3 个变异各被报出）；`photo_exact` 112 帧 0 像素差（阳性对照 4 个变异全被报出） | ✅ 3 缩放 / 按住的 EXIT 牌（三种边框各放大 6 倍）/ 空架 / 缩进开口的大图 / EXIF 转向 / 透明 PNG / 三语同一帧 / 菜单三语 | ⏸ 未做；另差一步：选图的真实文件对话框点"打开" |
 | 吉祥物 | MASCOT/MASCOT.EXE | ✅ | ✅ `golden.mascot`：24 个扇区、48 个帧号、12 条录制飞行 18760 个 tick（全部状态连同 rand 的种子逐值相等）、10257 次距离判定、8758 次转向判定、7120 步直接调用，44974 项 0 不符（变异对照 87 个：78 个被抓出，9 个证明不可观测）；`mascot_exact` 48 帧逐像素 0 差、命中区域与原版裁出的窗口区域逐点相同（仅少 48 个噪点像素）、12 条飞行经真实窗口逐 tick 一致（1 倍与 1.5 倍），0 不符 | ✅ 48 帧总览 ×2 / 1.5 与 2 倍 / 实时飞行 / 5 条航迹 / 三语菜单（两种设置各一） | ⏸ 未做 |
-| 邮件检查器 | MAILCHECK/MAILCHECK.EXE | ⏳ | | | |
+| 邮件检查器 | MAILCHECK/MAILCHECK.EXE | ⏳ 无窗口的三层已提交（模型、协议、传输）；托盘 / 设置对话框 / 飞行窗口 / 声音未做 | ✅ `golden.mailcheck`：34 个帧号、9472 步、27 条飞行 4087 个 tick、25 次决定、91 次微调、64 次间隔编辑、76 个对话框位置、21 存 12 读的 mailsave 块，14030 项 0 不符（变异 103/103 被杀）；`mail.protocols`：2285 条事本 11425 项 0 不符（变异 64/65，余 1 等价；另 12 万条重度损坏会话 0 不符）；`mail.wire`：79 项 0 失败；`mail.public`：3 台公开服务器 TLS 1.3 问候读到 | — | — |
 | 启动器 | LAUNCHER.EXE | ⏳ | | | |
 
 图例：✅ 完成并验证 ⏳ 未开始 ⏸ 待办。
@@ -151,7 +156,7 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
   `mascot_exact` 用逐像素的 `WM_NCHITTEST` 探测证明它与原版裁出的窗口区域逐点相同（只少那 48 个噪点像素）。
   33 ms 一个 tick；帧号没变就不重绘（原版每步都重绘）；带 `--dump` 时每次移动都出一帧，截图台据此读实时位置。
 
-## 邮件检查器要点（原版已静态拆解，2026-12-09 下午；实现未开始，动态录制还没做）
+## 邮件检查器要点（原版已静态拆解并经 Unicorn 录制；模型、协议、传输三层已实现，窗口未做）
 
 - `MAILCHECK.EXE` 是纯托盘程序：单实例互斥体"戦闘妖精雪風メールチェッカー"；一个看不见的弹出式工具窗口（类
   `mailchecker`，80×82，初始位置 (9999, 9999)，窗口过程不处理 WM_PAINT / WM_TIMER）；托盘图标没有提示文字，
@@ -176,11 +181,46 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
   状态的状态机，位置按极坐标递推 `x += round(u·cos(t°))`、`y += round(u·sin(t°))`（常数 π/180，u 是每步的
   像素速度：5 → 14 / 16 → 20 → 回落，t 在横滚阶段从 180° 到 540°）。起点 (屏宽, 屏高 − 180)；飞出屏幕左边
   （x + 82 < 0）后窗口回到 (9999, 9999)。
-- 待实现时的自主决定（调研已做，依据在决定表的 MAILCHECK 一行）：SChannel（`SCH_CREDENTIALS` 加系统默认协议集，Win11 含 TLS 1.3；证书
-  链与主机名的比对交给系统；凭据进凭据库）；POP3（995 / STARTTLS）与 IMAP（993 / STARTTLS）；检查放到工作
-  线程；出错不再弹模态框；只在邮件数比上次多时提醒。工具链缺的东西：这套 MinGW 没有 `wincred.h`，
-  `schannel.h` 里没有 `SCH_CREDENTIALS` / `TLS_PARAMETERS` / `SECBUFFER_ALERT`——要像 WIC 那样手写声明，并
-  对照 mingw-w64 头文件原文。
+- **已实现并提交的三层（都没有窗口）**：`mailcheck_model`（动画线程的状态机与步进、定时过程的取舍、间隔
+  编辑、对话框位置、旧 `mailsave.dat` 的解码，提交 a903da2）；`mailcheck_proto`（POP3 / IMAP / STARTTLS 的会话，
+  提交 335cd69）；`mailcheck_wire` + `app/tls` + `app/credstore`（套接字、TLS、凭据库，见下）。托盘、设置对话框、
+  飞行窗口、声音、导入尚未开始。
+- **会话（`mailcheck_proto`）**：POP3 是问候 → `USER` → `PASS` → `STAT` → `QUIT`，IMAP 是问候 → `A1 STARTTLS`（要
+  TLS 时）→ `B1 LOGIN` → `B2 STATUS INBOX (UNSEEN)` → `B3 LOGOUT`。状态指示符按 RFC 的位置读（原版在整段回应里
+  找 `-ERR`），一行上限 4096 字符，计数到 `INT_MAX` 封顶，断线或超时结束的会话不道别；两处 RFC 没写死的地方
+  定了：STARTTLS 开始后 PREAUTH 问候作废（RFC 3501 6.2.1），`+ok` 也算 `+OK`。日志里口令一律写成 `***`。
+  另有一份不共享代码的 Python 参考（`tools/ref_mail.py`）：2285 条事本逐行对拍，11425 项 0 不符。
+- **传输（`src/app/tls.*`）**：系统的 SChannel，`SCH_CREDENTIALS` v5、协议集交给系统默认（本机 Win11 含
+  TLS 1.3）。证书由系统存储校验链、主机名与时间（凭据标志 `SCH_CRED_NO_DEFAULT_CREDS` + 吊销检查"排除根、
+  查不到不失败"）；**不送客户端证书**：服务器索要时握手照常进行，强要时以"the server insists on a certificate
+  of the client's, and there is none to give"结束、不会挂死。检查在 995 / 993 直连 TLS 与 110 / 143 的 STARTTLS，
+  连接与等待都有超时；口令进凭据库（目标名 `YukikazeDesktop/mailcheck/<服务器>:<端口>/<账号>`）。不用 OAuth2 /
+  XOAUTH2（Gmail、Outlook 这类要"应用专用密码"才能用基本登录）；不走代理。
+- **TLS 1.3 的读写纪律（踩了一天才定位，改 `tls.cpp` 前必读）**：`DecryptMessage` 一次只喂**一条完整记录**；
+  握手后服务器发来的会话票据让 `DecryptMessage` 回 `SEC_I_RENEGOTIATE`，这时**那一条记录直接丢弃、用空输入调一次
+  `InitializeSecurityContextW` 收尾**（SChannel 内部已经处理过它），回 `SEC_E_OK` 即可。把 `SECBUFFER_EXTRA` 的字节
+  回喂给 ISC（curl 的做法）在本机 32 位进程里得到 `SEC_E_DECRYPT_FAILURE`——同一条记录被解密两次、序列号错位；
+  一条调用里票据后面跟着的数据也会丢。这是照 .NET 8 `SslStream.IO.cs` 的做法（先用 .NET 自己的 SslStream 在 32 位与
+  64 位各打通一次，排除了"32 位进程不行"）。另三条：写出只发"5 + 记录头里的长度"个字节（TLS 1.3 的 trailer 只是
+  预留空间，发满会在记录尾拖垃圾）；非成功状态下 SChannel 不改写缓冲区描述符，索引 0 仍是喂进去的记录且类型仍是
+  `SECBUFFER_DATA`，明文只从索引 1–3 取；`close_notify` 靠 `ApplyControlToken(SCHANNEL_SHUTDOWN)`——这个函数在系统
+  里只有这一个导出名，没有 `ApplyControlTokenW`，导入库里也有它，直接链接（此前按记错的 W 名运行时解析得到 NULL，
+  close_notify 从没发出去过，而旧测试没验证服务器收到）。
+- **证书校验的测试办法**：微软文档写明 `SCH_CREDENTIALS.hRootStore` 只对服务端有效，客户端的自动校验只认系统
+  存储，所以没法让 SChannel 信任测试自己的 CA。于是留了一个只给测试用的钩子 `app::CertificateJudge`（产品永不
+  传入）：测试把自己的 CA 装进**内存证书存储**（系统存储从不动），手工校验到该 CA 的链与主机名；
+  **"系统拒绝同一张证书"是其余所有检查的阳性对照**。
+- **验证**：`mail.wire` 79 项——3 种连法（直连 TLS 1.3、STARTTLS、明文）× 2 个协议 × 8 种结局、STARTTLS 被拒、
+  回显端口 256 KB 往返与真实的 `close_notify` 往返、握手无人应答 / 中途被断 / 明文端口上要 TLS、索要与强要客户端
+  证书、凭据库写入再删除，最终代码连跑 5 次 0 失败。`mail.public`（只读，只取问候，从不登录）：2026-12-09 实测
+  pop.gmail.com:995、outlook.office365.com:993、pop3.live.com:995 三台以 TLS 1.3 连通并读到问候；
+  imap.gmail.com 的 993 / 143 在本网络超时（不是客户端问题，同一个域名下 POP3 是通的）。
+- **没验证的**：真实服务器上的 STARTTLS（本网络到不了 143 端口，只在假服务器上验过）；真实账号登录与计数
+  （从不拿用户账号做测试）；非 ASCII 域名（代码经 `IdnToAscii`，没有对拍）。
+- **窗口部分还没做，届时沿用的自主决定**（用户要求的是"现代 TLS"，下面这些是配套的取舍，交付时要向用户交代）：
+  检查放到工作线程，界面不卡；出错不再弹模态框，改为气泡提示加日志；默认只在邮件数比上次多时飞一次，
+  另给"只要有邮件就每次都飞"的选项（原版只要服务器上有邮件就每次都提醒）；旧的 `mailsave.dat` 只读不删；
+  界面三语。
 
 ## 用户问题的答复（LAUNCHER 缺失按钮）
 
@@ -205,7 +245,10 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
   （参考帧所依赖的 GDI 行为：源矩形越过位图时，越界处目标不变——实测而非假设）、`image.formats`（图片读取对
   自制的 BMP / PNG / JPEG：缩放、8 种 EXIF 朝向、透明、BMP 的 alpha、拒绝非图片与放大；再对 GDI+ 写出的
   JPEG（4:2:0、质量 95、大端 EXIF 朝向 6）、带透明的 PNG、GIF、TIFF、BMP，与 GDI+ 自己读回的像素逐点对照；
-  3 个变异体各被报出）、`memo.store`、`i18n.detect`。
+  3 个变异体各被报出）、`memo.store`、`i18n.detect`、`golden.mailcheck`（飞行模型、定时取舍、间隔编辑、对话框
+  位置对录制向量与规范；103 个变异体抓出 103 个）、`mail.protocols`（POP3 / IMAP / STARTTLS 会话对 2285 条事本，
+  与 Python 参考共享 0 行代码；65 个变异体抓出 64 个，第 65 个等价）、`mail.wire`（套接字 + SChannel 对
+  `tests/mail_server.py`：79 项）、`mail.public`（公开服务器只读取问候；到不了就 SKIP）。
 - **像素级对拍**（贴图类配件的验收门禁）：程序 `--dump` 的真实合成帧对比"原版录制的 BitBlt 计划 +
   导出位图 + 原版位运算"的独立参考帧，缩放 1.0 下逐字节相等。`digital_exact` 92 帧、`calendar_exact`
   74 帧（日文 46 帧对原版、简中 26 帧、英文 2 帧）、`memo_exact` 40 帧、`calc_exact` 573 帧、`photo_exact`
@@ -331,27 +374,53 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
   读帧（见"测试与验证边界"）。产品代码没有回归。
 - **参考帧必须和被比较的帧用同一种语言取**：简中换了日历美术之后，凡是拿"另一个会话取的帧"当参考的地方
   都要传同一个 `--lang`。给门禁加一种语言时，顺手检查它比较的参考帧是怎么来的。
+- **SChannel 的 TLS 1.3 票据**：见"邮件检查器要点"的读写纪律。排查时先用现成的客户端分清仪器与产品——.NET 的
+  `SslStream` 在 32 位与 64 位都通（排除位数），本机 curl 也通，说明是调用方式的问题；每换一个猜测（凭据标志、
+  缓冲区布局、第一次调用的形状）都做一次对照再信。
+- **`ApplyControlToken` 没有 W 版**：这套 MinGW 的 `sspi.h` 硬把 `ApplyControlToken` 定义成 `ApplyControlTokenW`
+  （导入库里只有 `_ApplyControlToken@8`，系统 DLL 也只导出这一个名字）。链接器报"未定义"不等于"导入库没有"——
+  先用 `nm` 看导入库、`objdump -p` 看 DLL 的导出表，再决定是补声明还是运行时解析。同理 `ISC_RET_STREAM` 是
+  0x8000、`SP_PROT_TLS1_3_CLIENT` 是 0x2000，都是凭记忆写错过、回头从 mingw-w64 / Windows SDK 头文件原文核对的；
+  `sspi_ext.h` 里每一行都注明出处，不要凭记忆加。
+- **"系统回的缓冲区"在失败时不被改写**：`DecryptMessage` 回 `SEC_I_CONTEXT_EXPIRED` / `SEC_E_ILLEGAL_MESSAGE` 时，
+  输入描述符原样留着（索引 0 仍是 `SECBUFFER_DATA`、长度仍是整条记录），按类型收集"明文"会把密文当文本。
+  写"解析回包"的代码前，先用探针把每种状态下的缓冲区都打印一遍。
+- **"orderly 结束"的断言要对规范的关闭方式做**：用裸 `shutdown(SD_SEND)`（不发 close_notify）半关闭，OpenSSL
+  服务器回的是 fatal `decode_error` 而不是 close_notify（用密钥日志 + 手写 AES-GCM 把那条 24 字节记录解出来才
+  确定）。测试要先保证自己模拟的客户端行为是规范的，再去断言对端的反应。
 
 ## 遗留物（需用户确认后清理）
 
 - 通知区"幽灵"空图标：调试早期多次让程序落到真实桌面并被结束，约 7 个，鼠标划过即消失。
-- `tests/_scratch/`：约 216 项一次性调试脚本、探针与中间产物（已忽略，从未入库），其中 `_dl/` 下有下载的
-  参考件（`syukujitsu.csv`、`wic/wincodec.h` 与 `wincodec_proxy.h`，只读过、没执行过任何东西）；吉祥物一节留下
+- `tests/_scratch/`：一次性调试脚本、探针与中间产物（已忽略，从未入库），其中 `_dl/` 下有下载的参考件
+  （`syukujitsu.csv`、`wic/wincodec.h` 与 `wincodec_proxy.h`，只读过、没执行过任何东西）；吉祥物一节留下
   `_mascot_*` 35 项、`_mut/`（模型变异体的源码副本 16 项）；下午排查截图台又留了 `_memo_zh_diag.py`、
   `_memo_flow_repeat.py`、`_photo_settled_diag.py`、`_dump_race.py`、`_calc_held_diag.py`、`_calc_redump.py`、
-  `_calc_press_ids.py`、`_procs.ps1`、`_stop_race.ps1`、`_stop_mine.ps1`。
+  `_calc_press_ids.py`、`_procs.ps1`、`_stop_race.ps1`、`_stop_mine.ps1`；邮件检查器一节留下协议对拍的
+  `_mail_proto_mutants.py` / `_mail_proto_fuzz.py`，传输排查的 `_tls_probe.cpp` / `_tls_probe2.cpp` / `_tls_probe3.cpp`
+  （原始 SChannel 探针）与 `_probe2_*` / `_probe3_*.inc`、`_sslprobe/`（.NET SslStream 的小程序，x64 与 x86 各一份）、
+  `_echo_decrypt.py` + `_gcm.py`（手写 AES-GCM，解服务器回的告警记录）、`_curl_run.py`、`_probe_run.py`、
+  `_mail_wire_run.py`、`_mail_server_check.py`、`_build_one.py`、`_chain_probe.cpp`、`_sspi_symbols.py`、
+  `_sspi_codes.py`、`_doc_text.py`、`_bcrypt_try.py`、`_pylist.ps1`、`_dotnet_env.ps1`；`_dl/` 下新增 `sspi/`、
+  `winsdk/`、`dotnet/`（.NET 8 的 SslStream 源码）、`curl_schannel.c`、`curl_9451*.json`、`curl_9756.json`、
+  `sch_credentials.html`——也都是只读参考件，没编译、没执行。
 - `tests/out/shots/`：`calendar/` 下约 398 个早期会话目录（截图台现已自行清理新会话）、`digital/` 118 项、
   `analog/` 29 项、`calculator/` 下 4 个调试保留的会话目录，`debug_*.png` 调试读图 51 张（已忽略）。各用例的
   交付截图也在这里：顶层 113 张（含 `photo1_*` / `photo2_*` 相架截图）、`photo/menu*` 与 `calc/menu*` 的菜单面板、
   `photo/pictures/` 测试图片、`mascot/`（帧总览、缩放、实时、航迹、三语菜单面板）与 `mascot_smoke/`（调窗口时的
   早期读图）、`memo_diag/`（6 张备忘流程诊断图）。
-- `build/`：构建输出（已忽略），含 `build/tests/pictures/` 测试图片、几个 `_` 开头的探针 exe（`_mascot_w0.exe`）、
-  `_yukikaze.dis` 反汇编，以及 `_gate_control.log` / `_mutants.log` / `_regress*.log` / `_dump_race.log` /
-  `_photo_gate.log` 几份对照与回归日志。
+- `build/`：构建输出（已忽略），含 `build/tests/pictures/` 测试图片、几个 `_` 开头的探针 exe（`_mascot_w0.exe`、
+  `_chain_probe.exe`、`_tls_probe.exe`、`_tls_probe2.exe`、`_tls_probe3.exe`）、`_sslprobe/`（.NET 小程序的 x64 / x86
+  构建）、`_yukikaze.dis` 反汇编，以及 `_gate_control.log` / `_mutants.log` / `_regress*.log` / `_dump_race.log` /
+  `_photo_gate.log` / `_mail_proto_mutants.log` / `_p3_build.log` 几份对照与回归日志，`_dotnet_tree.json`（.NET 源码
+  树清单，18 MB）、`_echo_keys.log` / `_echo_sent*.bin` / `_server.der`（解告警记录时的密钥日志与抓包）；
+  `build/tests/mail_server/` 是假服务器的证书（测试自己的 CA 与服务器证书，`ca.key` / `server.key` 是私钥，
+  只用于 127.0.0.1）。
 
 ## 待办（按序）
 
-1. 邮件检查器(TLS) → 启动器（缺失的三个按钮按用户决定处理）。
+1. 邮件检查器的窗口部分（托盘图标与菜单、三语设置对话框、飞行窗口、声音、旧 `mailsave.dat` 导入、工作线程）
+   → 像素门禁 `mail_exact` + 三语截图 → 提交；然后启动器（缺失的三个按钮按用户决定处理）。
 2. 每个模块：原版行为录制 → 实现 → 控制台对拍 → 像素级参考对拍 → 私有桌面截图三语 → 原子提交。
 3. 真实桌面抽检（含导入对话框点"打开"、吉祥物的托盘菜单与右键菜单）；README / CHANGELOG / 许可与 AI 使用声明；
    版本 2.0.0。

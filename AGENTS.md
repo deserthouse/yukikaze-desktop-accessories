@@ -49,6 +49,7 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py photo_exact photo_shots   # 相架：像素对拍（需原件 + unicorn）/ 三语截图
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py mascot_exact mascot_shots   # 吉祥物：48 帧与命中区域对拍、12 条录制飞行逐 tick 对拍（含 1.5 倍）/ 截图
 .venv/Scripts/python.exe -I -X utf8 tools/emu.py <变体> <时> <分> <秒>    # 原版 ANALOG WM_PAINT 的指针多边形
+.venv/Scripts/python.exe -I -X utf8 tools/test.py mail.protocols mail.wire mail.public   # 邮件检查器：会话对拍 / 假服务器上的套接字与 TLS / 公开服务器只读取问候
 ```
 
 ## 写代码时的既定事实（都有过代价，改前先读 project_status.md 的对应条目）
@@ -158,3 +159,23 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
   向量行的 `region` 是 `-` 或槽位号，程序日志里是 −1。`MulDiv` 对负数是"四舍五入、半数远离零"（−1 × 1.5
   放在 −2，实测），截图台的 `muldiv` 必须一致。
 - 录制器的区域表在换机体的命令里会**整表重建**并立刻重切窗口：槽位索引要现查，建一次用到底会把它报成"没切"。
+- **SChannel 的 TLS 1.3 纪律**（`src/app/tls.cpp`，排查了一天）：`DecryptMessage` 一次只喂**一条完整记录**；握手后
+  服务器发来的会话票据让它回 `SEC_I_RENEGOTIATE`，那条记录**直接丢弃**、用**空输入**调一次
+  `InitializeSecurityContextW` 收尾，绝不把票据字节回喂（同一条记录解密两次 → `SEC_E_DECRYPT_FAILURE`；curl 那种
+  回喂 `SECBUFFER_EXTRA` 的做法在本机 32 位进程里不通，.NET `SslStream` 的做法通，32 / 64 位都验过）。写出只发
+  "5 + 记录头里的长度"个字节（TLS 1.3 的 trailer 只是预留空间）；明文只取缓冲区 1–3（失败时索引 0 原样留着整条
+  密文记录、类型仍是 `SECBUFFER_DATA`）。真正的重新握手（TLS 1.2）一律拒绝。
+- `close_notify` 靠 `ApplyControlToken(SCHANNEL_SHUTDOWN)`：这个函数**没有 W 版**（2014 的 `sspi.h` 把它宏定义成
+  `ApplyControlTokenW`，`sspi_ext.h` 里 `#undef` 并补了声明，直接链接）。`TlsStream::Shutdown()` 发出后读的一侧
+  仍然可用，直到对端自己的 close_notify。
+- `SCH_CREDENTIALS.hRootStore` 只对服务端有效：客户端的自动校验只认系统存储。测试要信任自己的 CA 只能走
+  `app::CertificateJudge` 钩子（产品永不传入），CA 装进**内存**存储、系统存储从不动；"系统拒绝同一张证书"是
+  `mail.wire` 的阳性对照。服务器索要客户端证书时加 `ISC_REQ_USE_SUPPLIED_CREDS` 重试同一份输入，再要就明确报错
+  （别写成无限循环）。
+- `tests/mail_server.py` 是假邮件服务器（9 个端口：明文 / STARTTLS 被拒 / TLS 1.3 / TLS 1.2 / 回显 / 索要与强要客户端
+  证书），证书用 PATH 上的 openssl 现做，只听 127.0.0.1。**不发 close_notify 的半关闭会让 OpenSSL 服务器回 fatal
+  `decode_error`**：断言"orderly 结束"前先 `tls.Shutdown()`。`mail.public` 只读取公开服务器的问候、从不登录；
+  网络到不了就 SKIP（本网络到不了 imap.gmail.com 的 143 / 993，POP3 是通的）。
+- **记住的常量与函数名不可信**：`ISC_RET_STREAM` = 0x8000、`SP_PROT_TLS1_3_CLIENT` = 0x2000、`ApplyControlToken`
+  无 W 版——都错过。往 `sspi_ext.h` 加东西一律对照 `tests/_scratch/_dl/` 里的头文件原文并注明出处；链接器报
+  "未定义"时先 `nm` 看导入库、`objdump -p` 看 DLL 的导出表，再决定补声明还是运行时解析。
