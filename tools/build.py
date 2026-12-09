@@ -33,8 +33,10 @@ COMMON_DEFINES = ["-DUNICODE", "-D_UNICODE", "-DWINVER=0x0A00", "-D_WIN32_WINNT=
 # procedure (measured on this machine: esp % 16 is 12 on some paths and 4 on others), while GCC lays
 # out 16-byte-aligned SSE spill slots on the assumption of 12 - a store to one of those on the other
 # path is an access violation.  Every function now realigns the stack it is given.
+# -Werror=format: an argument that does not match its conversion is a warning GCC can see and a crash
+# the tests only meet later (an int handed to "%s" took the mail check's runner down twice in an hour).
 CXXFLAGS = ["-std=gnu++11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-unknown-pragmas",
-            "-Wno-write-strings", "-Wno-missing-field-initializers", "-fno-exceptions", "-fno-rtti",
+            "-Wno-write-strings", "-Wno-missing-field-initializers", "-Werror=format", "-fno-exceptions", "-fno-rtti",
             "-msse2", "-mfpmath=sse", "-mstackrealign"] + COMMON_DEFINES
 LIBS = ["-lcomctl32", "-lcomdlg32", "-lshell32", "-lgdi32", "-lwinmm", "-lmsimg32", "-luxtheme", "-lws2_32",
         "-lsecur32", "-lcrypt32", "-ladvapi32", "-lole32", "-lshlwapi", "-static-libgcc", "-static-libstdc++"]

@@ -48,7 +48,7 @@ int main(int argc, char** argv) {
     PULONG pAttrs = NULL;               // 0: optional
     PTimeStamp pExp = &exp;
     const char* ansi = "localhost";
-    wchar_t* target = L"localhost";
+    const wchar_t* target = L"localhost";
     switch (variant) {
         case 1: pAttrs = &attrs; break;                  // non-NULL pfContextAttr
         case 2: pIn = &inb; break;                       // empty input descriptor instead of NULL
@@ -65,7 +65,7 @@ int main(int argc, char** argv) {
         s = InitializeSecurityContextA(&cred, NULL, (SEC_CHAR*)ansi, flags, 0, 0, pIn, 0, &ctx, &outb, pAttrs, pExp);
     else
         s = InitializeSecurityContextW(&cred, NULL, (SEC_WCHAR*)target, flags, 0, 0, pIn, 0, &ctx, &outb, pAttrs, pExp);
-    printf("ISC -> 0x%08lx token=%u attrs=0x%08lx\n", (unsigned long)s, ob.cbBuffer, (unsigned long)attrs);
+    printf("ISC -> 0x%08lx token=%u attrs=0x%08lx\n", (unsigned long)s, (unsigned)ob.cbBuffer, (unsigned long)attrs);
     if (ob.pvBuffer) FreeContextBuffer(ob.pvBuffer);
     DeleteSecurityContext(&ctx);
     FreeCredentialsHandle(&cred);

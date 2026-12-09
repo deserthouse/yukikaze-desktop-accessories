@@ -1636,15 +1636,23 @@ MAIL_KEY = (0, 153, 255)              # the frames' (0,0) pixel, COLORREF 0x00FF
 MAIL_TRAY, WM_CLOSE, WM_NOTIFY = 0x8064, 0x10, 0x4E
 EN_CHANGE, UDM_DELTAPOS = 0x300, -722
 MAIL_BOXES = {"接続エラー".encode("cp932"): 1, "環境設定エラー".encode("cp932"): 2, "システムエラー".encode("cp932"): 3}
+# the flights' screens: the common ones, the tallest, the widest, the smallest (its limits below zero) -
+# and widths at which the plane lands exactly on the boundaries a made-up screen never hits: a dive
+# step starting exactly at its limit (190, 254) or one pixel past it (192, 256: the limit is (CX - 82) / 2),
+# and its last recorded tick at x = -82 (172; the window is 82 wide) or x = -81 (173, 218)
 MAIL_SCREENS = ((1920, 1080), (1280, 720), (1024, 768), (800, 600), (640, 480), (2560, 1440), (1366, 768),
-                (3840, 2160), (200, 200), (300, 100), (1080, 1920), (7680, 4320))
+                (3840, 2160), (200, 200), (300, 100), (1080, 1920), (7680, 4320),
+                (192, 1080), (256, 1080), (190, 1080), (254, 1080), (172, 1080), (173, 1080), (218, 1080))
 MAIL_ANGLES = tuple(range(180, 541, 10))     # the only headings the thread flies: 180, and 190 .. 540 by tens
 MAIL_SPEEDS = 256                           # speeds 0 .. 255: the fastest the last state can reach is about 150
 
 
 def escape(data):
-    """Bytes as ASCII: printable characters as themselves, every other byte as \\xNN."""
-    return "".join(chr(b) if 0x20 <= b < 0x7F and b != 0x5C else "\\x%02x" % b for b in data)
+    """Bytes as ASCII, never an empty token: "-" when there are none; else every printable character but
+    the backslash as itself, and every other byte as \\\\xNN."""
+    if not data:
+        return "-"
+    return "".join(chr(b) if 0x21 <= b < 0x7F and b != 0x5C else "\\x%02x" % b for b in data)
 
 
 def mail_frame_path(res_id):
@@ -1699,9 +1707,9 @@ def mail_flight(name, screen, airframe, plan=(None,)):
             lines.append("K %d" % step[1])
         elif step == "R":
             o.thread_running = True                 # the plane has not left: its thread is still going round
+            lines.append("R")
             events = o.timer()
             loaded()
-            lines.append("R")
             lines.append("A %s" % mail_arrival(o, events))
         else:
             ticks = o.flight(step)
@@ -1800,33 +1808,40 @@ def mail_timer_lines():
             MAIL_BOXES[boxes[0].encode("cp932")] if boxes else 0,
             "-" if not reloaded else " ".join(str(f) for f in o.frames()), region, placed, thread, sound,
             "-" if not timers else timers[0], _s32(o.e.u32(o.G_SHOWN))))
-        return events
+
+    def window(airframe=0, sound=1, interval=10, result=1):
+        lines.append("C %d %d %d" % (airframe, sound, interval))
+        return MailCheckOracle(settings=dict(MAIL_SETTINGS, airframe=airframe, sound=sound, interval=interval),
+                               result=result)
 
     for result in range(-8, 1):
-        o = MailCheckOracle(settings=MAIL_SETTINGS, result=result)
+        o = window(result=result)
         o.create()
         record(o, result, False)
     for result in (1, 2, 99, 100, 101):
-        o = MailCheckOracle(settings=MAIL_SETTINGS, result=result)
+        o = window(result=result)
         o.create()
         record(o, result, False)
     # one window through a sequence: mail, mail again while flying, an error while flying, mail again,
     # and the tray menu switching the airframe: the next mail found loads the other seventeen bitmaps
-    o = MailCheckOracle(settings=MAIL_SETTINGS, result=1)
+    o = window()
     o.create()
     record(o, 1, False)
     record(o, 1, True)
     record(o, -2, True)
     record(o, 1, True)
     o.message(WM_COMMAND, 40004)
+    lines.append("K 40004")
     record(o, 1, True)
     o.message(WM_COMMAND, 40003)
+    lines.append("K 40003")
     record(o, 1, True)
     o.message(WM_COMMAND, 40004)
-    record(o, 100, False)
+    lines.append("K 40004")
+    record(o, 100, True)
     # the sound off, and the intervals that matter to the timer it arms again
     for interval, sound in ((1, 0), (30, 0), (60, 1), (2, 0)):
-        o = MailCheckOracle(settings=dict(MAIL_SETTINGS, interval=interval, sound=sound), result=-1)
+        o = window(sound=sound, interval=interval, result=-1)
         o.create()
         record(o, -1, False)
     return lines
@@ -1920,7 +1935,7 @@ def mail_dialog_lines():
                 message = [a for name, a in events if name == "MessageBoxA"][0]
                 assert message == ["チェック間隔エラー", "１～６０までの数値を入力してください", 16], message
             lines.append("E %s %d = %d %s" % (escape(text.encode("cp932")), value, 1 if boxes else 0,
-                                               restored[0] if restored else "-"))
+                                               escape(restored[0].encode("cp932")) if restored else "-"))
     for combo in (0, 1, 2, -1):
         o.combo = combo
         events = o.dialog_message(WM_COMMAND, 1006, 0)
@@ -2035,6 +2050,8 @@ def write_mailcheck():
     write("mailcheck_timer.txt", [
         "Golden vectors of the original MAILCHECK.EXE's timer procedure, recorded through tools/emu.py: what it",
         "does with the number of messages a check counted (negative = something went wrong).",
+        "C airframe sound interval   a window whose mailsave.dat says so (nothing loaded, no flight, screen 1920x1080)",
+        "K id                        a tray menu entry before what follows: 40003 the Super Sylph, 40004 Mave",
         "D result running airframe shown = kill box frames region x,y thread sound timer shown",
         "   running: a thread was flying (1) or not (0); shown: the airframe the bitmaps loaded are of (-1 = none);",
         "   kill: the timer was stopped; box: the message box shown (1 = connection, 2 = settings, 3 = system,",
@@ -2044,7 +2061,8 @@ def write_mailcheck():
     write("mailcheck_dialog.txt", [
         "Golden vectors of the original MAILCHECK.EXE's settings dialog and mailsave.dat, recorded through",
         "tools/emu.py (its dialog procedure interpreted by Unicorn, its stdio hooked).  Strings are bytes as",
-        "ASCII: printable characters as themselves, every other byte as \\xNN (CP932).",
+        "ASCII, never an empty token: \"-\" when there are none; else every printable character but the",
+        "backslash as itself, and every other byte as \\xNN (CP932).",
         "P sw sh x y desktopx desktopy = px py   where WM_INITDIALOG puts the dialog on a sw x sh screen: x, y",
         "                           from yukikaze.ini's [mailcheck] as they are when desktopx, desktopy are that",
         "                           screen, the middle of it otherwise (- = the key is not there)",
