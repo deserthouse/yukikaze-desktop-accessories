@@ -12,6 +12,7 @@ From other tools:   from emu import PeEmu ; e = PeEmu("CLOCK/ANALOG0.EXE") ; e.c
 """
 import collections
 import math
+import re
 import struct
 import sys
 from pathlib import Path
@@ -90,6 +91,9 @@ STDCALL = {
     "GetProcAddress": 2,
     # ...and the photo stands: their picture files and their menu's radio items
     "LoadImageA": 6, "GetOpenFileNameA": 1, "CheckMenuRadioItem": 5,
+    # ...and the mail checker: its POP3 socket (WSOCK32), its threads and its modeless settings dialog
+    "WSAStartup": 2, "WSACleanup": 0, "gethostbyname": 1, "socket": 3, "htons": 1, "connect": 3, "recv": 4,
+    "send": 4, "closesocket": 1, "GetExitCodeThread": 2, "CreateDialogParamA": 5, "IsDialogMessageA": 2,
 }
 STDIO = {"fopen": 2, "fclose": 1, "fread": 4, "fwrite": 4, "fseek": 3, "ftell": 1, "fgets": 3, "fputs": 2,
          "fprintf": -1, "printf": -1, "sprintf": -1, "_snprintf": -1}
@@ -239,11 +243,13 @@ class PeEmu:
             raise EmuError("%s at eip=0x%08x (last api %s)" % (ex, self.uc.reg_read(UC_X86_REG_EIP), self.log[-1] if self.log else None))
         return self.uc.reg_read(UC_X86_REG_EAX)
 
-    def balanced(self):
+    def balanced(self, leaves=0):
         """True right after call() when the code returned with the stack exactly where a correct
         stdcall callee (or a cdecl caller's cleanup) leaves it: STACK_TOP.  An import stub with the
-        wrong argument count makes this false - or, more often, derails the return first."""
-        return self.uc.reg_read(UC_X86_REG_ESP) == STACK_TOP
+        wrong argument count makes this false - or, more often, derails the return first.  `leaves`:
+        the DWORDs a cdecl callee called directly leaves behind for its caller to clean up (they
+        sit below STACK_TOP, where the stack grows to)."""
+        return self.uc.reg_read(UC_X86_REG_ESP) == STACK_TOP - 4 * leaves
 
     # ------------------------------------------------------------------ helpers
     def rd(self, va, n):
@@ -292,12 +298,13 @@ class PeEmu:
             uc.reg_write(UC_X86_REG_ESP, esp + 4)
             uc.reg_write(UC_X86_REG_EAX, value & 0xFFFFFFFF)
             uc.reg_write(UC_X86_REG_EIP, caller)
-        self.uc.hook_add(UC_HOOK_CODE, on_entry, begin=va, end=va)
+        return self.uc.hook_add(UC_HOOK_CODE, on_entry, begin=va, end=va)
 
     def hook_function(self, va, name, arity, fn):
         """Make the ORIGINAL's own function at VA - a cdecl callee with `arity` DWORD arguments - answer
         what `fn([args])` returns, and log the call under `name` like an import stub.  For the statically
-        linked CRT's stdio wrappers, which must not run over a made-up FILE *."""
+        linked CRT's stdio wrappers, which must not run over a made-up FILE *.  -> the hook, for
+        drop_hook() (the real function runs again once it is dropped)."""
         def on_entry(uc, address, size, _):
             esp = uc.reg_read(UC_X86_REG_ESP)
             values = struct.unpack("<%dI" % (arity + 1), bytes(uc.mem_read(esp, 4 * (arity + 1))))
@@ -305,7 +312,13 @@ class PeEmu:
             uc.reg_write(UC_X86_REG_ESP, esp + 4)
             uc.reg_write(UC_X86_REG_EAX, fn(list(values[1:])) & 0xFFFFFFFF)
             uc.reg_write(UC_X86_REG_EIP, values[0])
-        self.uc.hook_add(UC_HOOK_CODE, on_entry, begin=va, end=va)
+        return self.uc.hook_add(UC_HOOK_CODE, on_entry, begin=va, end=va)
+
+    def drop_hook(self, hook, va):
+        """Undo one hook_function() / stub_function() at `va`: the original code there runs again (the
+        block is dropped from the translation cache first, so the hooked version does not linger)."""
+        self.uc.hook_del(hook)
+        self.uc.ctl_remove_cache(va, va)
 
     def malloc(self, size):
         addr = self.heap_next
@@ -465,6 +478,32 @@ class DigitalOracle:
 
 def _s32(v):
     return v - 0x100000000 if v & 0x80000000 else v
+
+
+WSPRINTF = re.compile(r"%([-+0 #]*)(\d+)?(?:\.(\d+))?([ds])")
+
+
+def cdecl_wsprintf(e):
+    """What the original's wsprintfA call wrote: (length, text).  wsprintfA is cdecl, so dest, format
+    and the arguments are all on the stack the stub was entered on.  %d and %s with the CRT's flags and
+    width are understood, nothing else (the originals use nothing else)."""
+    esp = e.stub_esp
+    text = e.cstr(e.u32(esp + 8)).decode("cp932")
+    at, out, pos = 12, "", 0
+    for m in WSPRINTF.finditer(text):
+        out += text[pos:m.start()]
+        value = _s32(e.u32(esp + at))
+        at += 4
+        width = m.group(2) or ""
+        if m.group(4) == "d":
+            out += ("%" + m.group(1) + width + "d") % value
+        else:
+            out += ("%" + ("-" if "-" in m.group(1) else "") + width + "s") % e.cstr(value).decode("cp932")
+        pos = m.end()
+    out += text[pos:]
+    data = out.encode("cp932")
+    e.wr(e.u32(esp + 4), data + b"\0")
+    return len(data), out
 
 
 class CalendarOracle:
@@ -1237,19 +1276,7 @@ class MascotOracle:
         if name == "GetWindowLongA":
             return self.inst if a[1] == 0xFFFFFFFA else 0            # GWL_HINSTANCE
         if name == "wsprintfA":                                      # cdecl: (dest, format, ...)
-            esp = e.stub_esp
-            text, at, out = e.cstr(e.u32(esp + 8)).decode("cp932"), 12, ""
-            i = 0
-            while i < len(text):
-                if text[i] == "%" and i + 1 < len(text) and text[i + 1] in "ds":
-                    out += str(_s32(e.u32(esp + at))) if text[i + 1] == "d" else e.cstr(e.u32(esp + at)).decode("cp932")
-                    at += 4
-                    i += 2
-                else:
-                    out += text[i]
-                    i += 1
-            e.wr(e.u32(esp + 4), out.encode("cp932") + b"\0")
-            return len(out)
+            return cdecl_wsprintf(e)[0]
         if name == "GetCurrentDirectoryA":
             data = self.folder.encode("cp932")
             e.wr(a[1], data + b"\0")
@@ -1468,6 +1495,479 @@ class MascotOracle:
         class, the window, its tray icon; -> [event].  No message is delivered meanwhile."""
         self.events = []
         self.e.call(0x402020, [self.inst, 0, self.e.malloc(16), 1])
+        assert self.e.balanced(), self.e.log[-3:]
+        return list(self.events)
+
+
+class MailCheckOracle:
+    """The original MAILCHECK.EXE, interpreted over the handle-level GDI model.
+
+    A tray program whose only window is an 82 x 80 pop-up parked at (9999, 9999): every so many minutes
+    a POP3 conversation counts the mail on the server, and when there is some a plane flies across the
+    screen with a sound.  Its pieces are driven one at a time: creation() runs WinMain up to its first
+    GetMessage, create() runs WM_CREATE, check() runs the POP3 conversation over a scripted socket,
+    timer() runs the timer procedure on a check's result, flight() runs the animation thread one Sleep(40)
+    at a time, and dialog_message() delivers to the settings dialog.
+
+    `settings` is what mailsave.dat holds (None = there is no such file) - or `block`, its very bytes, when
+    what matters is what the original makes of them; `result`, when given, is what CheckMail answers the
+    timer procedure with, so that its decisions are recorded without a socket.  `ini` = what yukikaze.ini
+    holds, {(section, key): value}; `dialog_rect` = what GetWindowRect answers for the settings dialog.
+    `box` answers its message boxes (default: recorded, answered with OK).  The window regions are cut
+    from the colour key with one GetPixel per pixel (REGION_BUILDER) when mail is found; by default the
+    builder is skipped - with regions=True it runs for real over the exported bitmaps and every region
+    it builds is kept as the rectangles it was made of.
+    """
+
+    WINMAIN, WNDPROC, DLGPROC = 0x401A20, 0x401BC0, 0x401000
+    CHECK, TIMERPROC, FLIGHT, REGION_BUILDER = 0x401EA0, 0x402450, 0x402750, 0x401860
+    FOPEN, FREAD, FWRITE, FCLOSE = 0x402CB6, 0x402CC9, 0x402B8C, 0x402B36     # its statically linked CRT's
+    G_SERVER, G_ACCOUNT, G_PASSWORD = 0x40DF48, 0x40E048, 0x40E088   # 256, 64, 64 bytes; XOR 0xC0 on disk
+    G_INTERVAL, G_SOUND, G_AIRFRAME = 0x40E0C8, 0x40E0CC, 0x40E0D0  # ...these three plain
+    G_TIMER, G_FLIGHT_THREAD, G_DIALOG = 0x40DF44, 0x40E130, 0x40E180
+    G_BITMAPS, G_REGIONS = 0x40E138, 0x40DDE0                      # 17 bitmap handles, 17 region handles
+    G_SHOWN = 0x40B15C                 # the airframe the bitmaps loaded are of
+    SPIN_VALUE = 0x40DDC8              # the last interval the spin button agreed to
+    A_X, A_Y, A_COUNT, A_STATE = 0x40DDD8, 0x40DDDC, 0x40DE24, 0x40DE28     # the animation thread's state
+    A_STOP, A_LIMIT, A_FRAME, A_SPEED, A_ANGLE = 0x40DE2C, 0x40DE30, 0x40DE34, 0x40DE38, 0x40DE3C
+    DEGREES = 0x40A1E8                 # float pi / 180
+    BLOCK = 396                        # mailsave.dat: the three strings, then the three numbers
+    SIZE = (82, 80)                     # its frames: 82 wide, 80 high
+    FRAMES = {0: [123 + i for i in range(17)], 1: [104 + i for i in range(17)]}   # by airframe: Super Sylph, Mave
+    WM_TRAY, WM_NOTIFY, WM_INITDIALOG = 0x8064, 0x004E, 0x0110
+    SETTINGS, EXIT, SYLPH, MAVEN = 40001, 40002, 40003, 40004
+    STILL_ACTIVE = 0x103
+    RT_RGN_COPY = 5
+    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL = 0x0143, 0x0147, 0x014E
+
+    def __init__(self, settings=None, screen=(1920, 1080), ini=None, folder="C:\\GAME\\", regions=False,
+                 result=None, box=None, dialog_rect=(10, 20, 270, 260), block=None):
+        self.e = PeEmu("MAILCHECK/MAILCHECK.EXE")
+        self.hwnd, self.inst, self.dialog, self.window_dc = 0x100, 0x400000, 0x300, 0x777
+        self.screen, self.folder, self.ini = screen, folder, dict(ini or {})
+        self.settings, self.block, self.box, self.cursor = settings, block, box, (960, 540)
+        self.dialog_rect = tuple(dialog_rect)
+        self.events, self.classes, self.windows, self.boxes, self.files = [], [], [], [], []
+        self.copied, self.region_rects, self.region_frame, self.pixels = {}, {}, {}, {}
+        self.controls, self.combo = {}, -1                 # (dialog, id) -> its text; the sound list's selection
+        self.replies, self.fail, self.sent = [], {}, []    # what recv() answers, where the socket calls fail
+        self.ticks, self.stop_after = [], None
+        self.thread_running, self.window_exists, self.ended = False, True, None
+        self.nm = self.e.malloc(20)                        # an NM_UPDOWN put down for a WM_NOTIFY: hwnd, id, code, iPos, iDelta
+        self.gdi = GdiModel(self.e, lambda res_id: bitmap_size(self.e.pe, res_id))
+        self.e.on_api = self.api
+        if regions:
+            self.gdi.size_of = lambda res_id: self.SIZE if self._load_pixels(res_id) else None
+        else:
+            def skip_region(args):                                     # (hwnd, dc, w, h, HRGN *): a region of nothing
+                self.e.set_u32(args[4], self.e.new_handle())
+                return 0
+            self.e.hook_function(self.REGION_BUILDER, "MakeRegion", 5, skip_region)
+        self.e.hook_function(self.FOPEN, "fopen", 2, self._fopen)
+        self.e.hook_function(self.FREAD, "fread", 4, self._fread)
+        self.e.hook_function(self.FWRITE, "fwrite", 4, self._fwrite)
+        self.e.hook_function(self.FCLOSE, "fclose", 1, lambda args: 0)
+        self.result = result                       # what CheckMail answers; may be changed between calls
+        if result is not None:
+            self.e.stub_function(self.CHECK, lambda: self.result)
+
+    @staticmethod
+    def encode(settings):
+        """mailsave.dat as the original wrote it: every byte of the three strings XOR 0xC0, the numbers plain."""
+        out = bytearray()
+        for key, size in (("server", 256), ("account", 64), ("password", 64)):
+            data = settings[key].encode("cp932")[:size - 1]         # GetWindowTextA's limit leaves room for the NUL
+            out += bytes(c ^ 0xC0 for c in data.ljust(size, b"\0"))
+        return bytes(out) + struct.pack("<3i", settings["interval"], settings["sound"], settings["airframe"])
+
+    @classmethod
+    def decode(cls, block):
+        """The settings a mailsave.dat holds, from its bytes."""
+        def text(at, size):
+            data = bytes(c ^ 0xC0 for c in block[at:at + size])
+            return data[:data.find(b"\0") if b"\0" in data else size].decode("cp932", "replace")
+        out = {"server": text(0, 256), "account": text(256, 64), "password": text(320, 64)}
+        out.update(zip(("interval", "sound", "airframe"), struct.unpack_from("<3i", block, 384)))
+        return out
+
+    def _load_pixels(self, res_id):
+        if res_id not in self.pixels:
+            path = ROOT / "src" / "res" / "assets" / "mailcheck" / ("bmp%d.bmp" % res_id)
+            if not path.exists():
+                return None
+            sys.path.insert(0, str(ROOT / "tools"))
+            from bmp_colors import read_bmp
+            self.pixels[res_id] = read_bmp(path)[4]
+        return True
+
+    def _fopen(self, args):                                            # (path, mode)
+        name, mode = self.e.cstr(args[0]), self.e.cstr(args[1])
+        self.files.append(("fopen", name.decode("cp932"), mode.decode("ascii")))
+        if not name.endswith(b"mailsave.dat"):
+            return 0
+        if mode == b"w" or self.settings is not None or self.block is not None:
+            return 0x900
+        return 0
+
+    def _fread(self, args):                                            # (buffer, size, count, file)
+        if self.settings is None and self.block is None:
+            return 0
+        block = self.block if self.block is not None else self.encode(self.settings)
+        self.e.wr(args[0], block[:self.BLOCK].ljust(self.BLOCK, b"\0"))   # what the file holds; the rest stays
+        return 1 if len(block) >= self.BLOCK else 0
+
+    def _fwrite(self, args):                                           # (buffer, size, count, file)
+        self.saved = self.e.rd(args[0], args[1] * args[2])
+        return args[2]
+
+    def api(self, name, a):
+        e = self.e
+        text = lambda va, n=520: e.cstr(va, n).decode("cp932", "replace") if va else None   # noqa: E731
+        if name == "HeapAlloc":                                        # the CRT behind the region builder's malloc()
+            return e.malloc(a[2])
+        if name == "wsprintfA":                                        # cdecl: (dest, format, ...)
+            return cdecl_wsprintf(e)[0]
+        if name == "GetCurrentDirectoryA":
+            data = self.folder.encode("cp932")
+            e.wr(a[1], data + b"\0")
+            return len(data)
+        if name == "GetPrivateProfileIntA":
+            key = (text(a[0]), text(a[1]))
+            self.events.append((name, [key[0], key[1], _s32(a[2]), text(a[3], 270)]))
+            return int(self.ini[key]) if key in self.ini else _s32(a[2])
+        if name == "WritePrivateProfileStringA":
+            self.events.append((name, [text(v) for v in a[:3]]))
+            return 1
+        if name == "GetSystemMetrics":
+            return self.screen[a[0]] if 0 <= a[0] < 2 else 0
+        if name == "GetLastError":
+            return 0                                                  # the mutex is new: never ERROR_ALREADY_EXISTS
+        if name == "CreateMutexA":
+            self.events.append((name, [a[0], a[1], text(a[2], 64)]))
+            return e.new_handle()
+        if name == "RegisterClassExA":
+            wc = a[0]                                                 # WNDCLASSEXA: style +4, wndproc +8, name +40
+            self.classes.append({"name": text(e.u32(wc + 40), 64), "wndproc": e.u32(wc + 8), "style": e.u32(wc + 4)})
+            self.events.append((name, [self.classes[-1]["name"]]))
+            return 1
+        if name == "CreateWindowExA":
+            win = {"class": text(a[1], 64), "text": text(a[2], 128), "style": a[3], "ex_style": a[0],
+                   "x": _s32(a[4]), "y": _s32(a[5]), "w": _s32(a[6]), "h": _s32(a[7])}
+            self.windows.append(win)
+            self.events.append((name, [win["class"], _s32(a[0]), _s32(a[3]), win["x"], win["y"], win["w"], win["h"]]))
+            return self.hwnd
+        if name == "Shell_NotifyIconA":
+            nid = a[1]
+            self.events.append((name, [_s32(a[0]), e.u32(nid + 8), e.u32(nid + 12), e.u32(nid + 16), text(nid + 24, 64)]))
+            return 1
+        if name in ("LoadIconA", "LoadCursorA"):
+            return e.new_handle()
+        if name == "GetMessageA":
+            return 0                                                  # WM_QUIT at once: no message is ever delivered
+        if name in ("GetDC",):
+            self.events.append((name, [_s32(v) for v in a]))
+            return self.window_dc
+        if name in ("IsDialogMessageA", "TranslateMessage", "DispatchMessageA", "ShowWindow", "UpdateWindow",
+                    "SetForegroundWindow", "DestroyMenu", "PostQuitMessage", "ReleaseMutex", "CloseHandle",
+                    "ReleaseDC", "KillTimer", "GetSubMenu"):
+            self.events.append((name, [_s32(v) for v in a]))
+            return 0 if name == "IsDialogMessageA" else 1
+        if name == "SetTimer":                                         # (hwnd, id, ms, proc)
+            self.events.append((name, [_s32(v) for v in a]))
+            return 0x1000 + sum(1 for what, _x in self.events if what == "SetTimer")
+        if name == "MessageBoxA":                                      # (hwnd, text, caption, type)
+            self.events.append((name, [text(a[2]), text(a[1]), a[3]]))
+            self.boxes.append(self.events[-1][1])
+            return self.box(*self.events[-1][1]) if self.box else 1
+        if name == "PlaySoundA":                                       # (path, hmod, flags)
+            self.events.append((name, [text(a[0]), a[1], a[2]]))
+            return 1
+        if name == "CreateThread":                                     # (attrs, stack, proc, param, flags, id *)
+            self.events.append((name, [_s32(v) for v in a[:5]]))
+            self.thread_running = True
+            return e.new_handle()
+        if name == "GetExitCodeThread":                                # (thread, DWORD *)
+            self.events.append((name, [_s32(v) for v in a]))
+            e.wr(a[1], struct.pack("<I", self.STILL_ACTIVE if self.thread_running else 1))
+            return 1
+        if name == "FindWindowA":                                      # (class, name)
+            self.events.append((name, [text(a[0]), text(a[1])]))
+            return self.hwnd if self.window_exists else 0
+        if name == "GetCursorPos":
+            e.wr(a[0], struct.pack("<ii", *self.cursor))
+            return 1
+        if name in ("LoadMenuA", "TrackPopupMenu"):
+            self.events.append((name, [_s32(v) for v in a]))
+            return e.new_handle() if name == "LoadMenuA" else 1
+        if name == "CheckMenuRadioItem":
+            self.events.append((name, [_s32(v) for v in a]))
+            return 1
+        if name == "DestroyWindow":
+            self.events.append((name, [_s32(v) for v in a]))
+            if a[0] == self.hwnd:
+                self.window_exists = False
+            return 1
+        if name == "DefWindowProcA":
+            return 0
+        if name == "GetWindowLongA":
+            return self.inst if a[1] == 0xFFFFFFFA else 0            # GWL_HINSTANCE
+        if name in ("SetWindowLongA", "SetWindowPos"):
+            self.events.append((name, [_s32(v) for v in a]))
+            return 0 if name == "SetWindowLongA" else 1
+        if name == "GetWindowRect":
+            rect = self.dialog_rect if a[0] == self.dialog else (9999, 9999, 9999 + self.SIZE[0],
+                                                                  9999 + self.SIZE[1])
+            e.wr(a[1], struct.pack("<4i", *rect))
+            return 1
+        if name == "CreateDialogParamA":                               # (instance, template, owner, proc, param)
+            self.events.append((name, [_s32(v) for v in a]))
+            return self.dialog
+        if name == "GetDlgItem":                                       # (dialog, id)
+            self.events.append((name, [a[0], a[1]]))
+            return 0x2000 + a[1]
+        if name == "SetWindowTextA":                                   # (window, text)
+            self.controls[a[0]] = e.cstr(a[1], 600)
+            self.events.append((name, [a[0], text(a[1], 600)]))
+            return 1
+        if name == "GetWindowTextA":                                   # (window, buffer, max)
+            data = self.controls.get(a[0], b"")[:max(0, a[2] - 1)]
+            e.wr(a[1], data + b"\0")
+            self.events.append((name, [a[0], data.decode("cp932", "replace")]))
+            return len(data)
+        if name == "SendMessageA":                                     # (window, message, wparam, lparam)
+            wnd, msg, wp, lp = a
+            if msg == self.CB_ADDSTRING:
+                self.events.append(("CB_ADDSTRING", [text(lp)]))
+                return sum(1 for what, _x in self.events if what == "CB_ADDSTRING") - 1
+            if msg == self.CB_SETCURSEL:
+                self.combo = _s32(wp)
+                self.events.append(("CB_SETCURSEL", [self.combo]))
+                return 0
+            if msg == self.CB_GETCURSEL:
+                self.events.append(("CB_GETCURSEL", [self.combo]))
+                return self.combo & 0xFFFFFFFF
+            self.events.append((name, [_s32(v) for v in a]))
+            return 0
+        if name == "CombineRgn":                                       # (dest, src1, src2, mode)
+            self.events.append((name, [_s32(v) for v in a]))
+            if a[3] == self.RT_RGN_COPY:                               # dest becomes a copy of src1
+                self.region_rects[a[0]] = list(self.region_rects.get(a[1], []))
+                if self._frame_of(a[1]) is not None:
+                    self.region_frame[a[0]] = self._frame_of(a[1])
+            return 0                                                   # SIMPLEREGION is as good as any
+        if name == "SetWindowRgn":                                     # (hwnd, region, redraw)
+            self.events.append((name, [_s32(v) for v in a]))
+            return 1
+        if name == "CreatePolyPolygonRgn":                             # (points, counts, polygons, fill mode)
+            # the builder's polygons are (x0,y0) (x1,y0) (x1,y1) (x0,y1): rectangles kept as (x0, y0, x1, y1)
+            rects = [(p[0][0], p[0][1], p[2][0], p[2][1])
+                     for p in (e.points(a[0] + 32 * i, 4) for i in range(a[2]))]
+            handle = e.new_handle()
+            self.region_rects[handle] = rects
+            return handle
+        if name == "CreateRectRgn":
+            handle = e.new_handle()
+            self.region_rects[handle] = [(a[0], a[1], a[2], a[3])] if any(a[:4]) else []
+            return handle
+        if name == "CreateCompatibleBitmap":
+            handle = e.new_handle()
+            self.copied[handle] = None                                # empty until something is blitted into it
+            return handle
+        if name == "BitBlt":
+            blit = Blit(a[1], a[2], a[3], a[4], self.gdi.bitmap_of(a[5]), a[6], a[7], a[8])
+            self.gdi.record(blit)
+            dest = self.gdi.selected.get(a[0])
+            if dest in self.copied and a[8] == 0xCC0020 and a[1] == 0 and a[2] == 0:
+                self.copied[dest] = blit.bmp                 # the region builder's copy of a frame
+            return 1
+        if name == "GetPixel":                                         # COLORREF 0x00BBGGRR of what the DC shows
+            handle = self.gdi.selected.get(a[0])
+            res_id = handle - 0x10000 if handle is not None and handle >= 0x10000 else self.copied.get(handle)
+            rows = self.pixels.get(res_id)
+            if rows is None or not (0 <= a[1] < self.SIZE[0] and 0 <= a[2] < self.SIZE[1]):
+                return 0
+            r, g, b = rows[a[2]][a[1]]
+            return (b << 16) | (g << 8) | r
+        if name == "Sleep":
+            self._slept()
+            return 0
+        # ...its POP3 conversation, over a scripted socket
+        if name == "WSAStartup":
+            e.wr(a[1], struct.pack("<HH", 0x101, 0x101) + bytes(384))   # the WSADATA it is handed
+            return 0xFFFFFFFF if self.fail == "wsa" else 0
+        if name == "gethostbyname":
+            self.events.append((name, [text(a[0], 255)]))
+            if self.fail == "host":
+                return 0
+            if not hasattr(self, "hostent"):
+                self.hostent = e.malloc(32)                          # hostent: name, aliases, type, length, the list
+                e.wr(self.hostent, struct.pack("<IIHHI", self.hostent + 30, 0, 2, 4, self.hostent + 16))
+                e.wr(self.hostent + 16, struct.pack("<II", self.hostent + 24, 0))   # the list: one address, then its end
+                e.wr(self.hostent + 24, struct.pack("<I", 0x7F000001))             # 127.0.0.1
+            return self.hostent
+        if name == "socket":
+            return 0xFFFFFFFF if self.fail == "socket" else 0x500
+        if name == "htons":
+            return ((a[0] & 0xFF) << 8) | ((a[0] >> 8) & 0xFF)
+        if name == "connect":
+            return 0xFFFFFFFF if self.fail == "connect" else 0
+        if name == "recv":                                             # (socket, buffer, length, flags)
+            if not self.replies:
+                raise EmuError("the script has no reply left for recv(): " + repr([n for n, _x in self.e.log[-4:]]))
+            data = self.replies.pop(0).encode("cp932")
+            e.wr(a[1], data + b"\0")
+            return len(data)
+        if name == "send":                                             # (socket, buffer, length, flags)
+            self.sent.append(e.cstr(a[1], a[2]).decode("cp932", "replace"))
+            self.events.append((name, [self.sent[-1]]))
+            return a[2]
+        if name in ("closesocket", "WSACleanup"):
+            return 0
+        return self.gdi.api(name, a)
+
+    def _frame_of(self, region):
+        """The frame whose region `region` is - one of the seventeen the timer procedure cut, or a copy
+        of one made for a SetWindowRgn; None when it is neither."""
+        for frame in range(17):
+            if self.e.u32(self.G_REGIONS + 4 * frame) == region:
+                return frame
+        return self.region_frame.get(region)
+
+    def _slept(self):
+        """One Sleep(40) of the animation thread: the step before it was one tick - keep it, and past
+        `stop_after` of them end the thread's call by way of its return address."""
+        step, self.events = self.events, []               # what the thread did since the tick before
+        placed = [a for what, a in step if what == "SetWindowPos"]
+        shaped = [a for what, a in step if what == "SetWindowRgn"]
+        tick = self.flight_state()
+        tick["shape"] = self._frame_of(shaped[-1][1]) if shaped else None   # the frame whose region was set
+        tick["win"] = (placed[-1][2], placed[-1][3]) if placed else None    # where the window was put
+        self.ticks.append(tick)
+        if self.stop_after is not None and len(self.ticks) >= self.stop_after:
+            self.e.wr(self.e.stub_esp, struct.pack("<I", SENTINEL))   # the stub's own ret lands there
+
+    def flight_state(self):
+        """The animation thread's globals: where its step got to, and the state machine's."""
+        i32 = lambda va: _s32(self.e.u32(va))                           # noqa: E731
+        return {"x": i32(self.A_X), "y": i32(self.A_Y), "count": i32(self.A_COUNT), "state": i32(self.A_STATE),
+                "frame": i32(self.A_FRAME), "speed": i32(self.A_SPEED), "angle": i32(self.A_ANGLE)}
+
+    # ------------------------------------------------------------------ what it is asked
+    def message(self, msg, wparam=0, lparam=0):
+        """One message to its window procedure; -> [event]."""
+        self.events = []
+        self.e.call(self.WNDPROC, [self.hwnd, msg, wparam, lparam])
+        assert self.e.balanced(), self.e.log[-3:]
+        return list(self.events)
+
+    def create(self):
+        """WM_CREATE: mailsave.dat read; either its timer armed, or (no such file) the defaults and the
+        settings dialog opened; -> [event]."""
+        return self.message(WM_CREATE, self.inst)
+
+    def open_dialog(self):
+        """The settings dialog opened the way the tray's double click and the menu's first item do it
+        (WM_COMMAND 40001): created, then given its WM_INITDIALOG; -> [event] of both."""
+        events = self.message(WM_COMMAND, self.SETTINGS)
+        return events + self.dialog_message(self.WM_INITDIALOG, self.hwnd)
+
+    def dialog_message(self, msg, wparam=0, lparam=0, spin=None):
+        """One message to the settings dialog.  `spin`: (iPos, iDelta) of the WM_NOTIFY's NM_UPDOWN (the
+        spin button's UDN_DELTAPOS, -722), which is put down for the message; -> [event]."""
+        if spin is not None:
+            self.e.wr(self.nm, struct.pack("<Iiiii", 0x2000 + 1004, 1004, -722, spin[0], spin[1]))
+            lparam = self.nm
+        self.events = []
+        self.e.call(self.DLGPROC, [self.dialog, msg, wparam, lparam])
+        assert self.e.balanced(), self.e.log[-3:]
+        return list(self.events)
+
+    def set_control(self, ctl_id, text):
+        """What an edit of the settings dialog holds (GetWindowTextA answers it)."""
+        self.controls[0x2000 + ctl_id] = text.encode("cp932")
+
+    def set_spin_value(self, value):
+        """What the spin agreed to last (its global at 0x40ddc8): what an out-of-range interval is replaced with."""
+        self.e.set_u32(self.SPIN_VALUE, value)
+
+    def control(self, ctl_id):
+        return self.controls.get(0x2000 + ctl_id, b"").decode("cp932", "replace")
+
+    def check(self, replies=(), fail=None):
+        """CheckMail over a scripted socket: `replies` is what recv() answers, one per call, in order;
+        `fail` names where it breaks before any reply ("wsa", "host", "socket", "connect").
+        -> (the number of messages it counted, negative when something went wrong, what it sent)."""
+        self.replies, self.fail, self.sent, self.events = list(replies), fail, [], []
+        result = _s32(self.e.call(self.CHECK, [self.hwnd]) & 0xFFFFFFFF)
+        assert self.e.balanced(1), self.e.log[-3:]                        # cdecl: the window stays on the stack
+        return result, list(self.sent)
+
+    def timer(self):
+        """One call of the timer procedure, CheckMail answering what the oracle was made with; -> [event].
+        The animation thread it may start is not run here: flight() does that."""
+        self.events = []
+        self.e.call(self.TIMERPROC, [self.hwnd, WM_TIMER, 2, 0])
+        assert self.e.balanced(), self.e.log[-3:]
+        return list(self.events)
+
+    def flight(self, max_steps=None):
+        """The animation thread from where the timer procedure left it, one Sleep(40) at a time, until it
+        ends by itself (the plane is off the screen's left, or its window is gone) or after `max_steps`
+        ticks; -> [tick] (see _slept).  `ended` says which: "left" when the thread returned by itself
+        (the plane off the screen's left, the window put back at (9999, 9999)), "cut" otherwise."""
+        self.ticks, self.stop_after, self.events = [], max_steps, []
+        self.thread_running = True
+        self.e.call(self.FLIGHT, [self.hwnd])
+        # (it returns only once the plane is off the screen's left and its window is still there; with the
+        # window gone the original's thread goes round for ever - the remake will not copy that)
+        self.ended = "left" if self.e.balanced() else "cut"
+        self.thread_running = False
+        parked = ("SetWindowPos", [self.hwnd, -1, 9999, 9999, 0, 0, 1])
+        self.parked = self.ended == "left" and parked in self.events
+        return list(self.ticks)
+
+    def step_math(self, speed, angle):
+        """The step the animation thread takes with a given speed and angle, as its own code rounds it:
+        (dx, dy) from (0, 0) - its arithmetic at 0x402957 run directly, up to the second _ftol."""
+        e = self.e
+        got = []
+        after_cos = e.uc.hook_add(UC_HOOK_CODE, lambda uc, _a, _s, _u: got.append(uc.reg_read(UC_X86_REG_EAX)),
+                                  begin=0x402976, end=0x402976)
+        e.set_u32(self.A_SPEED, speed)
+        e.set_u32(self.A_ANGLE, angle)
+        e.set_u32(self.A_X, 0)
+        e.set_u32(self.A_Y, 0)
+        e.uc.reg_write(UC_X86_REG_ESP, STACK_TOP - 0x100)           # _ftol works on the stack
+        try:
+            e.uc.emu_start(0x402957, 0x40298B)
+        finally:
+            e.uc.hook_del(after_cos)
+        assert e.uc.reg_read(UC_X86_REG_EIP) == 0x40298B, "the step's arithmetic did not run to its end"
+        return _s32(got[0]), _s32(e.uc.reg_read(UC_X86_REG_EAX))   # x was stored already, y not yet: EAX
+
+    def settings_state(self):
+        """Its settings as they stand in memory: the three strings as the bytes they hold (NUL ended, as far
+        as the C string goes), the three numbers."""
+        e = self.e
+        return {"server": e.cstr(self.G_SERVER), "account": e.cstr(self.G_ACCOUNT), "password": e.cstr(self.G_PASSWORD),
+                "interval": _s32(e.u32(self.G_INTERVAL)), "sound": _s32(e.u32(self.G_SOUND)),
+                "airframe": _s32(e.u32(self.G_AIRFRAME))}
+
+    def frames(self):
+        """The 17 bitmaps loaded, by slot: a resource id, or None where none was loaded."""
+        return [(self.e.u32(self.G_BITMAPS + 4 * i) - 0x10000) if self.e.u32(self.G_BITMAPS + 4 * i) else None
+                for i in range(17)]
+
+    def region_rectangles(self, frame):
+        """With regions=True: the rectangles the original cut the region of frame `frame` from - one per
+        run of non-key pixels in a row - as (x0, y0, x1, y1)."""
+        return list(self.region_rects.get(self.e.u32(self.G_REGIONS + 4 * frame), ()))
+
+    def creation(self):
+        """WinMain up to its first GetMessage (answered at once with WM_QUIT): the mutex, the window
+        class, the window, its tray icon; -> [event].  No message is delivered meanwhile."""
+        self.events = []
+        self.e.call(self.WINMAIN, [self.inst, 0, self.e.malloc(16), 1])
         assert self.e.balanced(), self.e.log[-3:]
         return list(self.events)
 

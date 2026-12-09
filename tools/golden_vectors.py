@@ -1628,6 +1628,446 @@ def write_mascot():
     mascot_checks()
 
 
+# ---- MAILCHECK
+from emu import MailCheckOracle  # noqa: E402
+
+MAIL_SETTINGS = dict(server="pop.example.jp", account="yukikaze", password="sylph", interval=10, sound=1, airframe=0)
+MAIL_KEY = (0, 153, 255)              # the frames' (0,0) pixel, COLORREF 0x00FF9900: what the window region leaves out
+MAIL_TRAY, WM_CLOSE, WM_NOTIFY = 0x8064, 0x10, 0x4E
+EN_CHANGE, UDM_DELTAPOS = 0x300, -722
+MAIL_BOXES = {"接続エラー".encode("cp932"): 1, "環境設定エラー".encode("cp932"): 2, "システムエラー".encode("cp932"): 3}
+MAIL_SCREENS = ((1920, 1080), (1280, 720), (1024, 768), (800, 600), (640, 480), (2560, 1440), (1366, 768),
+                (3840, 2160), (200, 200), (300, 100), (1080, 1920), (7680, 4320))
+MAIL_ANGLES = tuple(range(180, 541, 10))     # the only headings the thread flies: 180, and 190 .. 540 by tens
+MAIL_SPEEDS = 256                           # speeds 0 .. 255: the fastest the last state can reach is about 150
+
+
+def escape(data):
+    """Bytes as ASCII: printable characters as themselves, every other byte as \\xNN."""
+    return "".join(chr(b) if 0x20 <= b < 0x7F and b != 0x5C else "\\x%02x" % b for b in data)
+
+
+def mail_frame_path(res_id):
+    return ROOT / "src" / "res" / "assets" / "mailcheck" / ("bmp%d.bmp" % res_id)
+
+
+def mail_arrival(o, events):
+    """What the timer procedure did about mail being found, from its [event]: the frame whose region the
+    window was cut to at once (- = it was not cut), where the window was put (- = nowhere), the thread
+    (new = started, run = the one flying was left to it, - = none), the sound played (- = none)."""
+    region = [a[1] for name, a in events if name == "SetWindowRgn"]
+    placed = [a[2:4] for name, a in events if name == "SetWindowPos"]
+    thread = "new" if any(name == "CreateThread" for name, _a in events) else ("run" if placed else "-")
+    played = [a[0] for name, a in events if name == "PlaySoundA"]
+    return "%s %s %s %s" % ("-" if not region else o._frame_of(region[0]), "-" if not placed else "%d,%d" % tuple(placed[0]),
+                            thread, "-" if not played else re.search(r"mail(-?\d+)\.wav", played[0]).group(1))
+
+
+def mail_tick_text(t):
+    """A tick of the animation thread: where the step got to, and what it did to the window."""
+    return "T = %d %d %d %d %d %d %d %d %s" % (t["x"], t["y"], t["count"], t["state"], t["frame"], t["speed"], t["angle"],
+                                               "-" if t["shape"] is None else t["shape"],
+                                               "-" if t["win"] is None else "%d,%d" % t["win"])
+
+
+def mail_flight(name, screen, airframe, plan=(None,)):
+    """One recorded flight: mail is found on a `screen` whose mailsave.dat says airframe `airframe`, then
+    `plan` runs in order - a number: that many ticks of the animation thread (None = to the end of the
+    flight); "R": mail found once more while the plane is still flying; ("K", id): a tray menu entry.
+    -> (lines, the oracle)."""
+    o = MailCheckOracle(settings=dict(MAIL_SETTINGS, airframe=airframe), screen=screen, result=1)
+    o.create()
+    frames = o.frames()
+    assert frames == [None] * 17                                    # WM_CREATE loads nothing: mail does
+    lines = ["C %s %d %d %d" % ((name,) + screen + (airframe,))]
+    shown = []
+
+    def loaded():
+        """An F line when the bitmaps changed since the last one."""
+        nonlocal shown
+        if o.frames() != shown:
+            shown = o.frames()
+            lines.append("F %s" % " ".join(str(f) for f in shown))
+
+    events = o.timer()
+    loaded()
+    lines.append("A %s" % mail_arrival(o, events))
+    for step in plan:
+        if isinstance(step, tuple):
+            assert step[0] == "K" and step[1] in (40003, 40004), step
+            o.message(WM_COMMAND, step[1])
+            lines.append("K %d" % step[1])
+        elif step == "R":
+            o.thread_running = True                 # the plane has not left: its thread is still going round
+            events = o.timer()
+            loaded()
+            lines.append("R")
+            lines.append("A %s" % mail_arrival(o, events))
+        else:
+            ticks = o.flight(step)
+            lines += [mail_tick_text(t) for t in ticks]
+            if step is None:
+                assert o.ended == "left" and o.parked, (name, o.ended, o.parked)
+                lines.append("E left")
+            else:
+                assert o.ended == "cut" and len(ticks) == step, (name, o.ended, len(ticks))
+    assert lines[-1] == "E left", name
+    return lines, o
+
+
+# name, screen, airframe, plan: full flights over many screens (both airframes, and the tallest, the widest,
+# the smallest: its limits below zero), and mail found again while the plane is flying - in every state it
+# passes through, and after the tray menu switched the airframe under it
+MAIL_FLIGHTS = (
+    ("sylph_1080p", (1920, 1080), 0, (None,)),
+    ("mave_1080p", (1920, 1080), 1, (None,)),
+    ("mave_720p", (1280, 720), 1, (None,)),
+) + tuple(("sylph_%dx%d" % screen, screen, 0, (None,)) for screen in MAIL_SCREENS[2:]) + (
+    ("again_early", (1920, 1080), 0, (3, "R", None)),
+    ("again_glide", (1920, 1080), 0, (40, "R", None)),
+    ("again_dive", (1920, 1080), 0, (62, "R", None)),
+    ("again_loop", (1920, 1080), 0, (100, "R", None)),
+    ("again_twice", (1920, 1080), 0, (20, "R", 30, "R", None)),
+    ("switched_under_it", (1920, 1080), 0, (100, ("K", 40004), "R", None)),
+    ("switched_back_under_it", (1920, 1080), 1, (100, ("K", 40003), "R", None)),
+)
+
+
+def mail_flight_lines():
+    lines, states = [], set()
+    for name, screen, airframe, plan in MAIL_FLIGHTS:
+        flight, o = mail_flight(name, screen, airframe, plan)
+        lines += flight
+        states |= {t["state"] for t in o.ticks}
+        print("  flight %-24s %4dx%-4d airframe %d" % ((name,) + screen + (airframe,)))
+    # every state but 4, which no step ever selects (state 3 goes to 5), is flown through
+    assert states == {0, 1, 2, 3, 5, 6, 7, 8}, sorted(states)
+    return lines
+
+
+def mail_trig_lines():
+    """-> lines: the step the thread takes for every speed and heading it can ever fly with."""
+    o = MailCheckOracle()
+    return ["G %d %d = %d %d" % ((speed, angle) + o.step_math(speed, angle))
+            for angle in MAIL_ANGLES for speed in range(MAIL_SPEEDS)]
+
+
+def mail_frame_lines():
+    """-> lines: the bitmap of every frame, both airframes, and the region cut for it - asserted against the
+    exported bitmap: exactly the pixels that are not the key colour."""
+    lines = []
+    for airframe in (0, 1):
+        o = MailCheckOracle(settings=dict(MAIL_SETTINGS, airframe=airframe), regions=True, result=1)
+        o.create()
+        o.timer()
+        frames = o.frames()
+        assert frames == MailCheckOracle.FRAMES[airframe], (airframe, frames)
+        for slot in range(17):
+            rects = o.region_rectangles(slot)
+            w, h, _bpp, _top, rows = bmp_colors.read_bmp(mail_frame_path(frames[slot]))[:5]
+            assert (w, h) == o.SIZE and rows[0][0] == MAIL_KEY, (airframe, slot)
+            # one row each; the first is the builder's quirk of starting with a zero-width rectangle at the origin
+            assert rects[0] == (0, 0, 0, 1), (airframe, slot, rects[0])
+            covered = set()
+            for x0, y0, x1, y1 in rects[1:]:
+                assert 0 <= x0 < x1 <= w and 0 <= y0 < h and y1 == y0 + 1, (airframe, slot, x0, y0, x1, y1)
+                covered.update((x, y0) for x in range(x0, x1))
+            shown = {(x, y) for y in range(h) for x in range(w) if rows[y][x] != MAIL_KEY}
+            assert covered == shown, (airframe, slot, len(covered), len(shown))
+            lines.append("F %d %d %d" % (airframe, slot, frames[slot]))
+            lines.append("R %d %d %s" % (airframe, slot, " ".join("%d,%d,%d,%d" % r for r in rects[1:])))
+    return lines
+
+
+def mail_timer_lines():
+    """-> lines: what the timer procedure does with a check's result - which errors stop the timer and
+    what they say, what mail found does to the window, the thread and the sound, how the timer is armed again."""
+    lines = []
+
+    def record(o, result, running):
+        o.result, o.thread_running = result, running
+        before, shown = o.frames(), _s32(o.e.u32(o.G_SHOWN))
+        events = o.timer()
+        reloaded = any(name == "LoadBitmapA" for name, _a in o.e.log)
+        if reloaded:
+            assert o.frames() != before                                   # a reload always loads the other airframe
+        boxes = [a[0] for name, a in events if name == "MessageBoxA"]
+        timers = [a[2] for name, a in events if name == "SetTimer"]
+        region, placed, thread, sound = mail_arrival(o, events).split(" ")
+        lines.append("D %d %d %d %d = %d %d %s %s %s %s %s %s %d" % (
+            result, running, o.settings_state()["airframe"], shown,
+            1 if any(name == "KillTimer" for name, _a in events) else 0,
+            MAIL_BOXES[boxes[0].encode("cp932")] if boxes else 0,
+            "-" if not reloaded else " ".join(str(f) for f in o.frames()), region, placed, thread, sound,
+            "-" if not timers else timers[0], _s32(o.e.u32(o.G_SHOWN))))
+        return events
+
+    for result in range(-8, 1):
+        o = MailCheckOracle(settings=MAIL_SETTINGS, result=result)
+        o.create()
+        record(o, result, False)
+    for result in (1, 2, 99, 100, 101):
+        o = MailCheckOracle(settings=MAIL_SETTINGS, result=result)
+        o.create()
+        record(o, result, False)
+    # one window through a sequence: mail, mail again while flying, an error while flying, mail again,
+    # and the tray menu switching the airframe: the next mail found loads the other seventeen bitmaps
+    o = MailCheckOracle(settings=MAIL_SETTINGS, result=1)
+    o.create()
+    record(o, 1, False)
+    record(o, 1, True)
+    record(o, -2, True)
+    record(o, 1, True)
+    o.message(WM_COMMAND, 40004)
+    record(o, 1, True)
+    o.message(WM_COMMAND, 40003)
+    record(o, 1, True)
+    o.message(WM_COMMAND, 40004)
+    record(o, 100, False)
+    # the sound off, and the intervals that matter to the timer it arms again
+    for interval, sound in ((1, 0), (30, 0), (60, 1), (2, 0)):
+        o = MailCheckOracle(settings=dict(MAIL_SETTINGS, interval=interval, sound=sound), result=-1)
+        o.create()
+        record(o, -1, False)
+    return lines
+
+
+# what yukikaze.ini's [mailcheck] holds: x, y (the dialog's place) and desktopx, desktopy (the screen it was
+# saved on) - or nothing yet
+MAIL_INI = (
+    (),
+    (("x", 200), ("y", 100), ("desktopx", 1920), ("desktopy", 1080)),
+    (("x", 200), ("y", 100), ("desktopx", 1280), ("desktopy", 720)),
+    (("x", 200), ("y", 100), ("desktopx", 1920), ("desktopy", 1040)),
+    (("x", 200), ("y", 100), ("desktopx", 1919), ("desktopy", 1080)),
+    (("x", -5), ("y", 3000), ("desktopx", 1920), ("desktopy", 1080)),
+    (("x", 200),),
+    (("desktopx", 1920), ("desktopy", 1080)),
+)
+
+
+def mail_position_lines():
+    """-> lines: where WM_INITDIALOG puts the settings dialog: x and y from yukikaze.ini as they are when
+    desktopx and desktopy are the screen it is shown on, the middle of the screen otherwise."""
+    lines = []
+    for screen in ((1920, 1080), (1280, 720), (300, 200), (301, 201), (200, 200)):
+        for case in MAIL_INI:
+            ini = dict(case)
+            variants = [ini]
+            if (ini.get("desktopx"), ini.get("desktopy")) != screen:        # ... and saved on this very screen
+                variants.append(dict(ini, desktopx=screen[0], desktopy=screen[1]))
+            for variant in variants:
+                o = MailCheckOracle(settings=MAIL_SETTINGS, screen=screen,
+                                    ini={("mailcheck", k): v for k, v in variant.items()})
+                o.create()
+                events = o.dialog_message(0x110, o.hwnd)
+                asked = [a[1] for name, a in events if name == "GetPrivateProfileIntA"]
+                assert asked == ["x", "y", "desktopx", "desktopy"], asked
+                placed = [a[2:4] for name, a in events if name == "SetWindowPos"]
+                lines.append("P %d %d %s = %d %d" % (screen + (" ".join("-" if k not in variant else str(variant[k])
+                                                                     for k in ("x", "y", "desktopx", "desktopy")),)
+                                                     + tuple(placed[0])))
+    return lines
+
+
+MAIL_TYPED = (                    # server, account, password, interval as typed, the sound list's selection
+    ("mail.example.ne.jp", "bunny", "supersylph", "45", 0),
+    ("", "", "", "60", 1),
+    ("ポップ.example.jp", "ユーザー", "パスワード", "1", 1),
+    ("s" * 255, "a" * 63, "p" * 63, "7", 0),
+    ("s" * 300, "a" * 80, "p" * 80, "7", 0),          # longer than their fields: what fits
+    ("x", "y", "z", "99", 0), ("x", "y", "z", "0", 0), ("x", "y", "z", "", 0), ("x", "y", "z", "-3", 0),
+    ("x", "y", "z", "abc", 0), ("x", "y", "z", "+8", 0), ("x", "y", "z", "007", 0), ("x", "y", "z", " 5", 0),
+    ("x", "y", "z", "5 ", 0), ("x", "y", "z", "6x", 0), ("x", "y", "z", "--1", 0), ("x", "y", "z", "+", 0),
+    ("x", "y", "z", " 7", 0), ("x", "y", "z", "9z", 0), ("x", "y", "z", "0x", 0), ("x", "y", "z", "-0", 0),
+)
+
+
+def mail_dialog_lines():
+    """-> lines: the settings dialog - what it opens with, its spin button, what it does about an interval
+    out of range, what OK saves and arms, where Close leaves the dialog in yukikaze.ini, the sound test."""
+    lines = []
+
+    def dialog(settings=MAIL_SETTINGS, screen=(1920, 1080)):
+        o = MailCheckOracle(settings=settings, screen=screen)
+        o.create()
+        o.open_dialog()
+        return o
+
+    o = dialog()
+    texts = [o.control(i) for i in (1000, 1001, 1002, 1003)]
+    assert texts == [MAIL_SETTINGS[k] for k in ("server", "account", "password")] + ["10"] and o.combo == 1
+    lines.append("I %s" % " ".join([str(o.combo)] + [escape(t.encode("cp932")) for t in texts]))
+    o = dialog(None)                                   # no mailsave.dat: its defaults, and the dialog opens
+    assert o.settings_state() == dict(server=b"", account=b"", password=b"", interval=30, sound=0, airframe=0)
+    lines.append("I %s" % " ".join([str(o.combo)] + [escape(o.control(i).encode("cp932")) for i in (1000, 1001, 1002, 1003)]))
+
+    o = dialog()
+    for text in ("30", "60", "1", "abc", "", "99", "6", " 5", "+3", "-2", "007", "5x", "-"):
+        for pos, delta in ((30, 1), (30, -1), (0, 7), (60, -3), (12, 0), (-4, 55), (5, -60)):
+            o.set_control(1003, text)
+            o.dialog_message(WM_NOTIFY, 1004, 0, spin=(pos, delta))
+            lines.append("S %s %d %d = %d" % (escape(text.encode("cp932")), pos, delta, o.e.u32(o.SPIN_VALUE)))
+    for value in (30, 1, 60, 7):
+        for text in ("5", "0", "61", "60", "1", "abc", "", " 30", "30x", "-5", "+7", "007", " 9", "6 ", "-", "00"):
+            o.set_spin_value(value)
+            o.set_control(1003, text)
+            events = o.dialog_message(WM_COMMAND, EN_CHANGE << 16 | 1003, 0x2000 + 1003)
+            boxes = [a[0] for name, a in events if name == "MessageBoxA"]
+            restored = [a[1] for name, a in events if name == "SetWindowTextA"]
+            assert bool(boxes) == bool(restored), (text, value)               # asked for, and put back: together
+            if boxes:
+                message = [a for name, a in events if name == "MessageBoxA"][0]
+                assert message == ["チェック間隔エラー", "１～６０までの数値を入力してください", 16], message
+            lines.append("E %s %d = %d %s" % (escape(text.encode("cp932")), value, 1 if boxes else 0,
+                                               restored[0] if restored else "-"))
+    for combo in (0, 1, 2, -1):
+        o.combo = combo
+        events = o.dialog_message(WM_COMMAND, 1006, 0)
+        played = [a[0] for name, a in events if name == "PlaySoundA"]
+        lines.append("B %d = %s" % (combo, re.search(r"mail(-?\d+)\.wav", played[0]).group(1)))
+
+    for screen in ((1920, 1080), (300, 200)):
+        o = dialog(screen=screen)
+        for rect in ((10, 20, 270, 260), (-8, -3, 252, 237), (100, 200, 360, 440)):
+            o.dialog_rect = rect
+            events = o.dialog_message(WM_CLOSE, 0)
+            writes = [a for name, a in events if name == "WritePrivateProfileStringA"]
+            assert writes == [["mailcheck", "x", str(rect[0])], ["mailcheck", "y", str(rect[1])],
+                              ["mailcheck", "desktopx", str(screen[0])], ["mailcheck", "desktopy", str(screen[1])]]
+            assert ("DestroyWindow", [o.dialog]) in events
+            lines.append("C %d %d %d %d %d %d = %s" % (rect + screen + (" ".join(a[2] for a in writes),)))
+            o.open_dialog()
+        cancel = o.dialog_message(WM_COMMAND, 2, 0)     # Cancel: the place saved too, then the dialog goes
+        assert [a for name, a in cancel if name == "WritePrivateProfileStringA"] == writes
+        assert ("DestroyWindow", [o.dialog]) in cancel
+
+    for server, account, password, interval, combo in MAIL_TYPED:
+        o = dialog()
+        for ctl, text in ((1000, server), (1001, account), (1002, password), (1003, interval)):
+            o.set_control(ctl, text)
+        o.combo = combo
+        events = o.dialog_message(WM_COMMAND, 1, 0)
+        assert ("DestroyWindow", [o.dialog]) in events                  # OK always closes it, whatever the interval
+        timers = [a[2] for name, a in events if name == "SetTimer"]
+        assert len(timers) == 1, events
+        fits = (server.encode("cp932")[:255], account.encode("cp932")[:63], password.encode("cp932")[:63])
+        state = o.settings_state()
+        # what it wrote decodes to what it holds - and that is the fields as typed, cut to what fits
+        assert MailCheckOracle.decode(o.saved) == dict(server=fits[0].decode("cp932"), account=fits[1].decode("cp932"),
+                                                       password=fits[2].decode("cp932"), interval=state["interval"],
+                                                       sound=combo, airframe=0), (server, state)
+        lines.append("O %s %s %d = %s %d" % (" ".join(escape(s) for s in fits), escape(interval.encode("cp932")), combo,
+                                             o.saved.hex(), timers[0]))
+    return lines
+
+
+def mail_load_lines():
+    """-> lines: what WM_CREATE makes of the mailsave.dat it finds - its bytes, and the settings the original
+    holds afterwards: the strings as the C strings they came to (one with no end runs on into what follows
+    it, as far as the zeros behind the block), the timer it arms."""
+    def block(server=b"", account=b"", password=b"", ints=(30, 0, 0)):
+        out = bytearray()
+        for data, size in ((server, 256), (account, 64), (password, 64)):
+            out += bytes(c ^ 0xC0 for c in data[:size]).ljust(size, b"\0")
+        return bytes(out) + struct.pack("<3i", *ints)
+
+    rng = random.Random(7)
+    wide = bytearray(block(b"s" * 256, b"account", b"pw"))      # the server fills its field: no end to it
+    assert wide[256] != 0
+    blocks = (
+        MailCheckOracle.encode(MAIL_SETTINGS), bytes(396), bytes(rng.randrange(256) for _ in range(396)), bytes(wide),
+        block(b"pop.example.jp", b"user", b"pw")[:100],          # a short file: the rest of the fields stays zero
+        block("ポップ.example.jp".encode("cp932"), "ユーザー".encode("cp932"), "パス".encode("cp932")),
+        block(ints=(-1, 5, 300)), block(ints=(0, 0, 0)), block(ints=(60, 1, 1)), block(ints=(61, 2, 2)),
+        block(password=b"p" * 64, ints=(0x01010101, 0x02020202, 0x03030303)),     # nothing ends it: the zeros behind
+        b"\xC0" * 396,                                            # every byte 0xC0: three empty strings, odd numbers
+    )
+    lines = []
+    for data in blocks:
+        o = MailCheckOracle(block=data)
+        events = o.create()
+        assert ("fopen", "mailsave.dat", "r") in o.files and not any(name == "CreateDialogParamA" for name, _a in events)
+        s = o.settings_state()
+        timers = [a[2] for name, a in events if name == "SetTimer"]
+        lines.append("L %s = %s %s %s %d %d %d %d" % (
+            data.hex(), escape(s["server"]), escape(s["account"]), escape(s["password"]), s["interval"], s["sound"],
+            s["airframe"], timers[0]))
+    return lines
+
+
+def write_mailcheck():
+    write("mailcheck_flights.txt", [
+        "Golden vectors of the original MAILCHECK.EXE's fly-by, recorded through tools/emu.py (its timer",
+        "procedure and animation thread interpreted by Unicorn over a handle-level GDI model, MSVC control",
+        "word 0x27F): every 40 ms of the thread, from mail being found to the plane off the screen's left.",
+        "C name sw sh airframe     a window whose mailsave.dat says `airframe` (0 = the Super Sylph, 1 = Mave), on a",
+        "                           sw x sh screen, is told that mail was found (a count of 1); its 17 bitmaps are",
+        "                           not loaded until then",
+        "F id ...                   the 17 bitmaps loaded, by slot (the frame index the thread shows)",
+        "A region x,y thread sound  what the timer procedure did about mail being found: the frame whose region the",
+        "                           window was cut to at once (- = it was not: the airframe is the one loaded),",
+        "                           where the window was put, new = a thread started / run = the plane is still",
+        "                           flying and was left to it, the sound played (- = none)",
+        "R                          mail found once more while the plane is still flying: the flight starts over",
+        "T = x y count state frame speed angle shape x,y   one tick after its step: the thread's globals, the frame",
+        "                           whose region the window was cut to, where the window was put",
+        "E left                     the thread ended by itself: the plane is off the screen's left (x + 82 < 0), the",
+        "                           window back at (9999, 9999)",
+        "K id                       a tray menu entry before what follows: 40003 the Super Sylph, 40004 Mave",
+    ], mail_flight_lines())
+    write("mailcheck_trig.txt", [
+        "Golden vectors of the original MAILCHECK.EXE's step arithmetic, recorded through tools/emu.py: its",
+        "code from 0x402957 run directly with a speed and a heading (degrees, times the float pi/180, through",
+        "fsin / fcos under MSVC's control word 0x27F, each product cut to a whole number towards zero).",
+        "Every heading the thread flies (180, and 190 .. 540 by tens) with every speed 0 .. 255.",
+        "G speed angle = dx dy",
+    ], mail_trig_lines())
+    write("mailcheck_frames.txt", [
+        "Golden vectors of the original MAILCHECK.EXE, recorded through tools/emu.py (its region builder",
+        "interpreted by Unicorn over a handle-level GDI model, one GetPixel per pixel as it wrote it).",
+        "F airframe slot id        the bitmap the timer procedure loads for slot `slot`: airframe 0 = the Super",
+        "                           Sylph (123 .. 139), 1 = Mave (104 .. 120)",
+        "R airframe slot x0,y0,x1,y1 ...  the region cut for that slot: one rectangle a pixel row high per run",
+        "                           of pixels that are not the key colour (0, 153, 255); exactly the non-key pixels",
+        "                           (asserted against the exported bitmap with every recording)",
+    ], mail_frame_lines())
+    write("mailcheck_timer.txt", [
+        "Golden vectors of the original MAILCHECK.EXE's timer procedure, recorded through tools/emu.py: what it",
+        "does with the number of messages a check counted (negative = something went wrong).",
+        "D result running airframe shown = kill box frames region x,y thread sound timer shown",
+        "   running: a thread was flying (1) or not (0); shown: the airframe the bitmaps loaded are of (-1 = none);",
+        "   kill: the timer was stopped; box: the message box shown (1 = connection, 2 = settings, 3 = system,",
+        "   0 = none); frames: the bitmaps loaded (- = none were); region / x,y / thread / sound: as in the flights",
+        "   (A line); timer: the milliseconds the timer was armed with again (- = it was not)",
+    ], mail_timer_lines())
+    write("mailcheck_dialog.txt", [
+        "Golden vectors of the original MAILCHECK.EXE's settings dialog and mailsave.dat, recorded through",
+        "tools/emu.py (its dialog procedure interpreted by Unicorn, its stdio hooked).  Strings are bytes as",
+        "ASCII: printable characters as themselves, every other byte as \\xNN (CP932).",
+        "P sw sh x y desktopx desktopy = px py   where WM_INITDIALOG puts the dialog on a sw x sh screen: x, y",
+        "                           from yukikaze.ini's [mailcheck] as they are when desktopx, desktopy are that",
+        "                           screen, the middle of it otherwise (- = the key is not there)",
+        "I combo interval server account password   what it opens with: the sound list's selection, the fields",
+        "S text pos delta = value   its spin button's UDN_DELTAPOS while the interval edit shows `text`: value =",
+        "                           atoi(text) - delta; under 1 it is 60, over 60 it is 1",
+        "E text value = box restored   an EN_CHANGE of the interval edit showing `text`, `value` being what the spin",
+        "                           agreed to last: box 0 = the text stands; 1 = \"1 .. 60\" is asked for and the text",
+        "                           is put back (\"%2d\" of value)",
+        "B combo = n                the sound test plays wave\\mail<n>.wav",
+        "C left top right bottom sw sh = x y desktopx desktopy   what Close / Cancel writes to yukikaze.ini from the",
+        "                           dialog's rectangle and the screen",
+        "O server account password interval combo = mailsave.dat timer   what OK saves (hex, 396 bytes: the three",
+        "                           strings each byte XOR 0xC0, then interval, sound, airframe): the strings and the",
+        "                           interval as typed (the strings cut to what fits: 255, 63, 63 bytes), the sound",
+        "                           list's selection - and the milliseconds the timer is armed with (interval *",
+        "                           60000, as a 32-bit number; never looked at, however it came out)",
+        "L mailsave.dat = server account password interval sound airframe timer   what WM_CREATE makes of a file with",
+        "                           these bytes (hex): the strings as the C strings it holds afterwards, the timer it",
+        "                           arms",
+    ], mail_position_lines() + mail_dialog_lines() + mail_load_lines())
+
+
 def main():
     crosscheck()
     wanted = sys.argv[1:]
@@ -1649,6 +2089,8 @@ def main():
         write_photostand()
     if not wanted or "mascot" in wanted:
         write_mascot()
+    if not wanted or "mailcheck" in wanted:
+        write_mailcheck()
 
 
 if __name__ == "__main__":

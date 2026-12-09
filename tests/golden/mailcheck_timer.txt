@@ -1,0 +1,32 @@
+# Golden vectors of the original MAILCHECK.EXE's timer procedure, recorded through tools/emu.py: what it
+# does with the number of messages a check counted (negative = something went wrong).
+# D result running airframe shown = kill box frames region x,y thread sound timer shown
+#    running: a thread was flying (1) or not (0); shown: the airframe the bitmaps loaded are of (-1 = none);
+#    kill: the timer was stopped; box: the message box shown (1 = connection, 2 = settings, 3 = system,
+#    0 = none); frames: the bitmaps loaded (- = none were); region / x,y / thread / sound: as in the flights
+#    (A line); timer: the milliseconds the timer was armed with again (- = it was not)
+D -8 0 0 -1 = 1 3 - - - - - 600000 -1
+D -7 0 0 -1 = 1 2 - - - - - 600000 -1
+D -6 0 0 -1 = 1 2 - - - - - 600000 -1
+D -5 0 0 -1 = 1 2 - - - - - 600000 -1
+D -4 0 0 -1 = 1 3 - - - - - 600000 -1
+D -3 0 0 -1 = 1 3 - - - - - 600000 -1
+D -2 0 0 -1 = 1 1 - - - - - 600000 -1
+D -1 0 0 -1 = 1 3 - - - - - 600000 -1
+D 0 0 0 -1 = 0 0 - - - - - - -1
+D 1 0 0 -1 = 0 0 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 0 1920,900 new 1 - 0
+D 2 0 0 -1 = 0 0 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 0 1920,900 new 1 - 0
+D 99 0 0 -1 = 0 0 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 0 1920,900 new 1 - 0
+D 100 0 0 -1 = 0 0 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 0 1920,900 new 1 - 0
+D 101 0 0 -1 = 0 0 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 0 1920,900 new 1 - 0
+D 1 0 0 -1 = 0 0 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 0 1920,900 new 1 - 0
+D 1 1 0 0 = 0 0 - - 1920,900 run 1 - 0
+D -2 1 0 0 = 1 1 - - - - - 600000 0
+D 1 1 0 0 = 0 0 - - 1920,900 run 1 - 0
+D 1 1 1 0 = 0 0 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 0 1920,900 run 1 - 1
+D 1 1 0 1 = 0 0 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 0 1920,900 run 1 - 0
+D 100 0 1 0 = 0 0 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 0 1920,900 new 1 - 1
+D -1 0 0 -1 = 1 3 - - - - - 60000 -1
+D -1 0 0 -1 = 1 3 - - - - - 1800000 -1
+D -1 0 0 -1 = 1 3 - - - - - 3600000 -1
+D -1 0 0 -1 = 1 3 - - - - - 120000 -1
