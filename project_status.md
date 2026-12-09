@@ -4,8 +4,9 @@
 
 ## 一句话
 
-《戦闘妖精雪風デスクトップアクセサリー》(2003) 的方案 B 原生重制：框架、构建、测试台与头两个模块
-（指针时钟 ×4、数字时钟 ×4）已打通并验收；其余 5 类 9 个配件待做。
+《戦闘妖精雪風デスクトップアクセサリー》(2003) 的方案 B 原生重制：框架、构建、测试台与头三个模块
+（指针时钟 ×4、数字时钟 ×4、日历 ×2 含备忘便笺）已打通并验收；其余 7 个配件待做（计算器 ×2、相架 ×2、
+吉祥物、邮件检查器、启动器）。
 
 ## 已拍板的决定
 
@@ -16,14 +17,20 @@
 | MAILCHECK | SChannel：POP3S 995 / IMAPS 993 / STARTTLS，凭据走凭据库，非阻塞线程 | 用户要求"现代 TLS" |
 | 工具链 | 仅用本机现有 CodeBlocks MinGW GCC 4.9.2 (32 位)，经 8.3 短路径 | `tools/build.py --probe` 45 项通过 |
 | 原版行为 | 不原生运行原版；用 Unicorn 解释执行 + API 打桩录制（`tools/emu.py`） | 原生运行未获授权 |
+| 原版美术里的英文 | 日 / 英界面保留原版位图；简中界面另出两张位图：星期栏「日一二三四五六」、月牌「1月…12月」（`tools/localize_calendar.py`，id + 200） | 2003 版对日本用户也是英文；用户要求中文界面 |
+| 小按钮的字 | 日历 EXIT、便笺 SAVE / EXIT 在三种语言下都保留字母 | 平面只有 5–6 px 高，四种字体 × 8–11 px 都放不下可读的汉字（见 `tests/out/shots/debug_face_zh*.png`）。**是否改汉字待用户定夺**，可行的是紧凑方案：便笺按钮 11px 的"保存/退出"（挤）、日历按钮用"✕" |
+| 备忘的存法 | `<设置目录>\memo\YYYYMM.txt`（UTF-8），旧 `<yyyy><mm>.dat` 经托盘菜单导入 | 原版存法会丢数据（见下） |
 
 ## 架构
 
 ```
 Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例互斥 Local\Yukikaze.Desktop.<name>
  ├─ src/app/        框架：命令行/缩放/时钟(app)、i18n、settings(UTF-16 INI)、gdi(预乘表面+重采样+GDI 画布)、
- │                  dialog(内存 DLGTEMPLATEEX)、tray、sprite_window(分层精灵窗口：拖动/DPI/托盘/菜单位置)
- ├─ src/accessories/ 配件：accessories(注册表) · analog + analog_hands · digital_plan + digital · clock_settings(已) · 其余待做
+ │                  dialog(内存 DLGTEMPLATEEX + app::MessageDlg)、tray、sprite_window(分层精灵窗口：拖动/DPI/托盘/菜单位置)、
+ │                  press_state(自绘按钮的按下/悬停/取消)
+ ├─ src/accessories/ 配件：accessories(注册表) · analog + analog_hands · digital_plan + digital · clock_settings ·
+ │                  calendar_model(无窗口的月历模型) + calendar_art(id 映射，含简中) + calendar(月历窗口) +
+ │                  calendar_memo(存取/导入) + calendar_memo_window(便笺)；其余待做
  ├─ src/i18n/       strings_{ja,zh,en}.txt -> gen_strings.py -> strings_gen.*（不入库）
  └─ src/res/        manifest(PerMonitorV2, comctl32 v6) · yukikaze.rc · 导出素材(不入库，构建时现导)
 ```
@@ -36,8 +43,8 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
 |---|---|---|---|---|---|
 | 指针时钟 ×4 | CLOCK/ANALOG0–3.EXE | ✅ | ✅ 完整角度域 3360 条 0 不符 | ✅ 3 缩放 / 12 时刻 / 对话框与菜单三语 | ⏸ 未做 |
 | 数字时钟 ×4 | CLOCK/DIGITAL0–3.EXE | ✅ | ✅ 翻页状态机 4×2819 帧 0 不符；92 帧与原版逐像素一致 | ✅ 3 缩放 / 8 时刻 / 4 种翻页过渡 / 对话框与菜单三语 | ⏸ 未做 |
-| 日历 ×2 | CALENDAR/CALENDAR1–2.EXE | ⏳ | | | |
-| 计算器 ×2 | CALCULATOR/CALCULATOR1–2.EXE | ⏳ | | | |
+| 日历 ×2（含备忘便笺） | CALENDAR/CALENDAR1–2.EXE | ✅ | ✅ `golden.calendar`：132 个原版月份网格、1200 个法定月份、8 次按钮导航、16 绘制计划、20 选中日计划、4 便笺计划、7270 次点击运行、486 个官方节假日，0 不符；`memo.store`；`calendar_exact` 74 帧 0 像素差；`memo_exact` 40 帧 0 像素差 | ✅ 12 个钉死日期 × 2 变体 / 3 缩放 / 菜单三语 / 三语美术（1:1、×3、1.5 倍）/ 便笺三语流程与导入 | ⏸ 仅差一步：导入时的真实文件对话框点"打开" |
+| 计算器 ×2 | CALCULATOR/CALCULATOR1–2.EXE | ⏳ 下一个 | | | |
 | 相架 ×2 | PHOTOSTAND/PHOTOSTAND1–2.EXE | ⏳ | | | |
 | 吉祥物 | MASCOT/MASCOT.EXE | ⏳ | | | |
 | 邮件检查器 | MAILCHECK/MAILCHECK.EXE | ⏳ | | | |
@@ -51,6 +58,23 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
 锁存值恰等于当前秒时个位不翻页、直接跳变（整点 0→1 时可见）。原版缺陷已修：设置存到 `analog.dat`
 却读 `digital.dat`（设置永远存不住、还会覆盖指针时钟的设置）→ 各自独立 INI 节；响铃那一秒原版每
 50 ms 重放一次音频（开头结巴）→ 每分钟只响一次。
+
+日历要点：
+
+- 月历窗口（`src/accessories/calendar.cpp`）按原版的绘制计划逐条 blit 复现，只画在底板的非色键像素上：
+  年份牌、月份牌、日期数字、"今天"的框、选中日的高亮、五个自绘按钮（按住期间跟随指针、失去捕获即取消）。
+  模型 `calendar_model` 没有窗口，控制台测试直接拿它对录制向量。
+- **年份 2000–2099**：原版只带 2000–2010 的年份牌，其它年份直接销毁窗口。2011–2099 的年份牌由原版字形
+  按规则合成（`tools/export_assets.py`，规则先在 2010 上自证；2000–2010 逐字节保留）。
+- **节假日按当年法律**（快乐星期一、春分秋分、2007/2020 改制、振替休日、国民休日），与内阁府
+  2000–2027 的列表逐日一致。修掉的原版缺陷：点击矩形越界读 42 格数组；2008、2009 年的 5 月 6 日漏标。
+- 备忘便笺（`calendar_memo_window.cpp`）是原版"memo"窗口的像素级复现，里面是真的多行编辑框。
+  原版把一个月的备忘存在**当前目录**的 `<yyyy><mm>.dat`（31×450 字节 Shift-JIS），只在 SAVE 时写，
+  且每次换月都把文件读回来盖掉已输入的内容 → 现在是 `<设置目录>\memo\YYYYMM.txt`（UTF-8），最后一次
+  按键 2 秒后、换日、关闭、退出、系统关机时原子写入（临时文件 + 改名）；旧文件由托盘菜单"导入"转换，
+  已有备忘的日期不覆盖；读不懂的月份只读、永不覆写；长备忘按需出现滚动条（原版没有，读不到底）。
+- 简中界面只换两张位图（底板 bmp301、月份牌 bmp303），blit 计划不变，所以同一套像素门禁对简中同样成立。
+  月牌的字去掉后底座是从 12 张牌"多数逐点一致"的像素重建的（每张牌的词都盖住底座中央，没有原版可抄）。
 
 ## 用户问题的答复（LAUNCHER 缺失按钮）
 
@@ -66,14 +90,20 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
 - **控制台**：`tools/test.py` → `emu.selftest`（记录器阳性对照 25 项：控制字 0x27F、原版 `__ftol`、
   stdcall 桩参数个数与栈平衡、翻译块缓存、指针几何对独立转写、数字时钟创建与翻页）、
   `golden.analog_hands`（C++ 对原版录制向量 3360 条）、`golden.digital_frames`（4 变体 × 2819 帧，
-  录制时逐帧与 `tools/digital_model.py` 的汇编转写互证，6 个变异体全被抓出）、`i18n.detect`。
-- **像素级对拍**：`tests/harness/shoot.py digital_exact` —— 程序 `--dump` 的真实合成帧对比"原版录制的
-  BitBlt 计划 + 导出位图 + 原版位运算"的独立参考帧，缩放 1.0 下逐字节相等（92 帧 0 像素差）。
-  这是贴图类配件的验收门禁，后续模块照此办理。
+  录制时逐帧与 `tools/digital_model.py` 的汇编转写互证，6 个变异体全被抓出）、`golden.calendar`
+  （月历模型对录制向量与内阁府列表；13 个变异体抓出 12 个，第 13 个等价）、`memo.store`、`i18n.detect`。
+- **像素级对拍**（贴图类配件的验收门禁）：程序 `--dump` 的真实合成帧对比"原版录制的 BitBlt 计划 +
+  导出位图 + 原版位运算"的独立参考帧，缩放 1.0 下逐字节相等。`digital_exact` 92 帧、`calendar_exact`
+  74 帧（日文 46 帧对原版、简中 26 帧、英文 2 帧）、`memo_exact` 40 帧，均 0 像素差。
+  门禁先做过阳性对照：简中帧对原版参考差 1728 / 1135 像素，日、英帧对简中参考差同样数字。
+- **真实控件流程**：`memo_flow`（便笺经投递消息走真实控件：载入、输入、自动保存、换日、清空、关闭、
+  只读、滚动条）与 `memo_import`（三种语言的"打开"对话框外观 + `--show import=<文件夹>` 走通选完之后
+  的流程），三种语言 0 失败。
 - **截图**：私有桌面启动程序，取程序 `--dump` 的合成帧（含 alpha）与 PrintWindow 抓的对话框；菜单在
   私有桌面无法弹出，改由 `--show menu` 导出条目。**这不等于 DWM 最终呈现**，交付前必须做一次真实桌面
   抽检（尚未做）。
-- **未验证**：真实桌面外观、拖动/托盘/置顶/响铃等交互、原版程序动态基线（未获授权）。
+- **未验证**：真实桌面外观、拖动/托盘/置顶/响铃等交互、导入对话框里点"打开"的那一步（私有桌面上
+  资源管理器式对话框不响应投递的消息）、原版程序动态基线（未获授权）。
 
 ## 踩过的坑（改相关代码前必读）
 
@@ -95,19 +125,33 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
 - 重采样：负的过冲值经 `uint32_t` 钳位变 255（品红/绿边）；预乘像素必须 `颜色 ≤ alpha`。
 - `STARTUPINFO.lpDesktop` 在本沙箱不生效；`WM_PRINTCLIENT` 跨进程传 HDC 无效（GDI 句柄按进程隔离），
   截图只能 PrintWindow 或程序自 dump；私有桌面开菜单要 `DESKTOP_CREATEMENU`。
-- 这台 2014 版 MinGW 头缺：`WM_DPICHANGED`、`NIF_SHOWTIP`、`NIN_SELECT`、`MUI_LANGUAGE_NAME`、
-  `GetTickCount64`、`GetUserPreferredUILanguages`、`SetThreadUILanguage`、`INT32_MIN`（C++ 下）
-  （已在 `src/win_compat.*` 补齐）。
-- `SSPI InitializeSecurityContextW` 的 `pfContextAttr` 传 NULL 在本机 sspicli 内访问违例，必须给非空指针。
+- **截图台进程本身在真实桌面上**（`WinSta0\Default`，已实测）：任何会建窗口的探针必须先在那个线程上
+  `SetThreadDesktop(私有桌面)` 并带"没出现在私有桌面就自杀"的保险。2026-12-09 事故：探针线程没切桌面，
+  测试消息框在用户桌面上挂了约 2–3 分钟。
+- **系统 `MessageBox` 的按钮文字不跟随线程 UI 语言**（Win11 10.0.28000 实测：英文线程仍是"确定"），
+  公共文件对话框则跟随 → 面向用户的消息一律用 `app::MessageDlg`。
+- `EM_ISREADONLY`(0xBF) 在本机对只读编辑框也回 0；`EM_SETREADONLY` 是 0xCF（当查询用会顺手把编辑框
+  改成可写）。只读状态读样式位 `ES_READONLY`。
+- `SetWindowTextW` 会触发 `EN_CHANGE`：先置文本再清脏标志，否则一打开就"有未保存的修改"。
+- 备忘字体：日文界面用原版的 14px MS Gothic 位图字形；字体名要写英文 "MS Gothic"，日文名
+  "ＭＳ ゴシック" 在 14px 下实现出的字形行间无空隙。
+- **这台机器的系统界面语言是简中**：截图台每次启动都必须显式传 `--lang`，否则默认就落到简中
+  （现在会连美术一起变）。
+- 月牌去字：按行在字母两侧之间插值会留横向条纹，长词（SEPTEMBER 等）够到牌面两端的斜边还会留残端。
+  12 张月牌是同一个底座，无字处的像素逐点相同——底座取"≥4 张牌完全一致"的像素，中央高光（12 张全被
+  盖住）用两侧直边 + 圆顶的模型补，再用"两张牌一致且贴近模型"的像素替换。14 倍放大读图验收。
+- 改门禁前先验证仪器：给简中加对拍时，先确认"错的程序"会让它报错（见上），再信任它的通过。
 
 ## 遗留物（需用户确认后清理）
 
 - 通知区"幽灵"空图标：调试早期多次让程序落到真实桌面并被结束，约 7 个，鼠标划过即消失。
-- `tests/_scratch/`：一次性调试脚本与撤回的 `dib_decode.*` 手写位图解码器（已忽略，从未入库）；
-  `build/`、`tests/out/`：构建与截图输出（已忽略）。
+- `tests/_scratch/`：约 125 项一次性调试脚本、探针与中间产物（已忽略，从未入库）。
+- `tests/out/shots/`：`calendar/` 下约 398 个早期会话目录（截图台现已自行清理新会话）、`digital/` 118 项、
+  `analog/` 29 项，以及 `debug_*.png` 调试读图 20 张（已忽略）。
+- `build/`：构建输出（已忽略）。
 
 ## 待办（按序）
 
-1. 日历 ×2 → 计算器 ×2 → 相架 ×2 → 吉祥物 → 邮件检查器(TLS) → 启动器。
+1. 计算器 ×2 → 相架 ×2 → 吉祥物 → 邮件检查器(TLS) → 启动器（缺失的三个按钮按用户决定处理）。
 2. 每个模块：原版行为录制 → 实现 → 控制台对拍 → 像素级参考对拍 → 私有桌面截图三语 → 原子提交。
-3. 真实桌面抽检；README / CHANGELOG / 许可与 AI 使用声明；版本 2.0.0。
+3. 真实桌面抽检（含导入对话框点"打开"）；README / CHANGELOG / 许可与 AI 使用声明；版本 2.0.0。

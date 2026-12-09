@@ -699,9 +699,11 @@ def calendar_session(variant, today, steps=(), scale="1", extra=(), settle=0.3, 
         time.sleep(settle)
         post_steps(hwnd, steps)
         time.sleep(settle)
-        return wait_dump(dump)
+        frame = wait_dump(dump)
     finally:
         app.close()
+    shutil.rmtree(folder, ignore_errors=True)             # the frame is read: the session's scratch goes
+    return frame
 
 
 _calendar_oracle = {}

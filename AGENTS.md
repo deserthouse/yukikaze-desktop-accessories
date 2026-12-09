@@ -44,6 +44,7 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py analog_scales  # 某个用例 -> tests/out/shots/*.png
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py digital_exact   # 像素级对拍（需原件 + unicorn）
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py memo_exact memo_flow memo_import   # 备忘：对拍 / 真实控件流程 / 导入
+.venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py calendar_exact calendar_langs   # 月历：三语像素对拍（需原件 + unicorn）/ 三语美术截图
 .venv/Scripts/python.exe -I -X utf8 tools/emu.py <变体> <时> <分> <秒>    # 原版 ANALOG WM_PAINT 的指针多边形
 ```
 
@@ -77,3 +78,11 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
   带 u32 序号，内容相同的两帧才分得清新旧。
 - 日文界面备忘字体是原版的 14px MS Gothic 位图字形（行距紧属正常）。字体名用英文 "MS Gothic"：日文名
   "ＭＳ ゴシック" 在 14px 下实现出的字形行间无空隙。
+- **简中界面的日历美术**：`calendar_art::res_id` 在简中下把底板、月份牌换成 `bmp301` / `bmp303`
+  （`tools/localize_calendar.py`，由 `tools/export_assets.py` 在每次构建时现生成；构建机必须有 SimHei，
+  否则导出断言失败）。日 / 英界面用原版位图。改美术只准经过这个模块——"字的区域之外逐字节等于原版"
+  和"色键不动"是导出时的断言，别绕开。四个小按钮（EXIT / SAVE / EXIT）保留字母，是否改汉字待用户定夺。
+- 月牌上没有字的地方是重建的：12 张牌是同一个底座，"≥4 张逐点一致"的像素即底座，中央高光靠两侧直边 +
+  圆顶模型补。**别再用逐行插值去字**：会留横向条纹，长词还会在牌面两端留残端。
+- **截图台启动配件必须显式传 `--lang`**：本机系统界面语言是简中，不带 `--lang` 默认就是简中界面
+  （连美术一起变）。给门禁加语言或变体之前先做阳性对照——先确认"错的程序"会让它报错，再信它的通过。
