@@ -2086,6 +2086,282 @@ def write_mailcheck():
     ], mail_position_lines() + mail_dialog_lines() + mail_load_lines())
 
 
+# ---- LAUNCHER
+from emu import LauncherOracle  # noqa: E402
+
+# the screens the drag rule is recorded on: the common ones, two on which the 150 x 58 launcher does not fit
+LAUNCH_DRAG_SCREENS = ((1920, 1080), (2560, 1440), (800, 600), (160, 59), (100, 40))
+
+# the buttons that take a menu: (button, menu resource, first and last entry of its radio range)
+LAUNCH_MENUS = ((0, 106, 40002, 40005), (1, 106, 40002, 40005), (2, 107, 40006, 40007), (3, 107, 40006, 40007),
+                (6, 107, 40006, 40007))
+# the ten kinds in the order of their buttons, and the Japanese strings that name them
+LAUNCH_LABELS = ("アナログ時計", "デジタル時計", "カレンダー", "電卓", "メールチェッカー", "マスコット", "フォトスタンド",
+                 "壁紙設定", "スライディングパズル", "ラウンディングパズル")
+LAUNCH_LABEL_KEYS = ("analog", "digital", "calendar", "calculator", "mailcheck", "mascot", "photostand", "wallpaper",
+                     "slide", "round")
+LAUNCH_TYPES = (-1, 0, 1, 2, 3, 4, 99)      # what the selected variant may be when a button is clicked
+LAUNCH_STATES = (0, 0x01, 0x10, 0x11, 0x13, 0x41, 0x80, 0xFF)    # DRAWITEMSTRUCT.itemState
+LAUNCH_SCREENS = ((1920, 1080), (2560, 1440), (1024, 768), (800, 600), (1367, 769), (641, 481), (160, 59), (100, 40))
+LAUNCH_PLACES = ((None, None), (-7, 300), (1900, 1070), (-500, -500), (0, 0))    # None = no x / y in the ini
+
+
+def launcher_labels():
+    """The ten kinds' names as src/i18n/strings_ja.txt carries them (the originals' own words)."""
+    text = (ROOT / "src" / "i18n" / "strings_ja.txt").read_text(encoding="utf-8")
+    out = []
+    for key in LAUNCH_LABEL_KEYS:
+        match = re.search(r"^accessory\.%s = (.*)$" % key, text, re.M)
+        assert match, "accessory.%s is not in the Japanese strings" % key
+        out.append(match.group(1).rstrip("\r"))
+    return out
+
+
+def launcher_strings(key):
+    """One line `key = value` of src/i18n/strings_ja.txt."""
+    text = (ROOT / "src" / "i18n" / "strings_ja.txt").read_text(encoding="utf-8")
+    match = re.search(r"^%s = (.*)$" % re.escape(key), text, re.M)
+    assert match, "%s is not in the Japanese strings" % key
+    return match.group(1).rstrip("\r")
+
+
+def launcher_labels():
+    """The ten kinds' names as src/i18n/strings_ja.txt carries them (the originals' own words)."""
+    return [launcher_strings("accessory." + key) for key in LAUNCH_LABEL_KEYS]
+
+
+def launcher_checks():
+    """What the original does about its start-up, its tray icon, its menus, its ini and its dragging -
+    asserted, as the remake follows it."""
+    o = LauncherOracle()
+    startup = o.startup
+    names = [name for name, _a in startup]
+    assert names[:3] == ["CreateMutexA", "PlaySoundA", "LoadIconA"]
+    assert startup[0][1] == ["Launcher"]                                  # one launcher at a time
+    assert startup[1][1] == ["laun.wav", 0x20001]                          # SND_FILENAME | SND_ASYNC, from the folder
+    cls = next(a for name, a in startup if name == "RegisterClassExA")
+    assert cls == {"style": 3, "wndproc": o.WNDPROC, "brush": 6, "class": "Launcher"}
+    window = next(a for name, a in startup if name == "CreateWindowExA")
+    title = launcher_strings("title.launcher")
+    assert window == ["Launcher", 0x82000000, 885, 511, 150, 58, 0, title]   # WS_POPUP | WS_MINIMIZEBOX, centred
+    reads = [a for name, a in startup if name == "GetPrivateProfileIntA"]
+    assert reads == [["launcher", "x", 885], ["launcher", "y", 511], ["launcher", "desktopx", 1920], ["launcher", "desktopy", 1080]] \
+        + [["launcher", "type%d" % i, 2 if i < 2 else 0] for i in range(10)]
+    tray = next(a for name, a in startup if name == "Shell_NotifyIconA")
+    assert tray == [0, {"size": 88, "hwnd": o.windows[0]["hwnd"], "id": 0, "flags": 7, "message": 0x8064, "tip": title}]
+    assert names[names.index("UpdateWindow"):] == ["UpdateWindow", "LoadIconA", "Shell_NotifyIconA"]
+    assert [name for name, _a in o.created if name == "DefWindowProcA"] == []      # WM_CREATE was handled whole
+    # WM_CREATE: the ten buttons, a tooltip for each, the three bitmaps, five procedures subclassed
+    buttons = o.buttons()
+    assert [(b[0], b[1], b[2], b[3], b[4]) for b in buttons] == [(2000 + i, 25 + 24 * (i % 5), 5 + 24 * (i // 5), 24, 24)
+                                                                  for i in range(10)]
+    assert [b[5] for b in buttons] == list(LAUNCH_LABELS) == launcher_labels()
+    assert all(e[0] == "CreateWindowExA" and e[1][:3] == ["BUTTON", 0x5000000B, 25 + 24 * (i % 5)]          # WS_CHILD | WS_VISIBLE | BS_OWNERDRAW
+               for i, e in enumerate(o.created[:10]))
+    tools = [a for name, a in o.created if name == "SendMessageA"]
+    tips = [e[1] for e in o.created if e[0] == "CreateWindowExA" and e[1][0] == "tooltips_class32"]
+    assert len(tools) == len(tips) == 10 and all(t[1] == 1 for t in tips)            # TTS_ALWAYSTIP
+    for i, tool in enumerate(tools):
+        assert tool == [0x404, 0x11, o.button(i), [0, 0, 24, 24], buttons[i][5]]     # TTM_ADDTOOL: IDISHWND | SUBCLASS
+    assert o.bitmaps() == [102, 103, 104]
+    # Only the buttons with a menu have their procedure replaced (0, 1, 2, 3, 6): the others are plain BUTTONs
+    assert [(a[0], a[1]) for name, a in o.created if name == "SetWindowLongA"] == [(o.button(i), o.BUTTON_PROC[i])
+                                                                                   for i, _m, _f, _l in LAUNCH_MENUS]
+    # The tray icon: a left press raises the launcher (0x201), a right press - 0x204, WM_RBUTTONDOWN: the
+    # original opened its menus on the press - raises it and opens the EXIT menu
+    assert [name for name, _a in o.tray_click(0x201)] == ["SetForegroundWindow"]
+    o.cursor = (300, 200)
+    right = o.tray_click(0x204)
+    assert [name for name, _a in right] == ["SetForegroundWindow", "LoadMenuA", "TrackPopupMenu"] and right[1][1] == [105]
+    assert right[2][1][1:4] == [0, 300, 200] and right[2][1][5] == o.hwnd
+    o.cursor = (300, 200)
+    o.message(0x00A4, 2, 0)                                                # a right click on the face (it answers HTCAPTION)
+    assert o.events == [("LoadMenuA", [105]), ("TrackPopupMenu", [1, 0, 300, 200, 0, o.hwnd, 0])]
+    # The EXIT entry destroys the window; that saves the ini and takes the icon out of the tray
+    o.message(0x0111, 40001, 0)
+    assert o.events == [("SendMessageA", [o.hwnd, 0x0002, 0, 0])]
+    o.rect, o.screen = (37, 88, 187, 146), (1920, 1080)
+    o.set_types([1, 1, 0, 0, 0, 0, 1, 0, 0, 0])
+    assert o.save() == [("x", "37"), ("y", "88")] + [("type%d" % i, str(v)) for i, v in enumerate([1, 1, 0, 0, 0, 0, 1, 0, 0, 0])] \
+        + [("desktopx", "1920"), ("desktopy", "1080")]
+    o.message(0x0002)
+    # (the fourth DeleteObject is the tray icon's handle, freed with the wrong API)
+    assert [name for name, _a in o.events] == ["WritePrivateProfileStringA"] * 14 + ["DeleteObject"] * 4 + [
+        "ReleaseMutex", "CloseHandle", "Shell_NotifyIconA", "PostQuitMessage"]
+    assert o.events[-2][1][0] == 2                                         # NIM_DELETE
+    # WM_MOVING: while it is dragged, its rectangle is kept inside the screen - a side more than 5 pixels
+    # past an edge is put flush to it - and that is so wherever the taskbar is on that one screen
+    o.screen = (1920, 1080)
+    bottoms = (0, 1040, 1920, 1080)
+    for rect in ((-20, 2000, 130, 2058), (1900, 5, 2050, 63), (100, 100, 250, 158), (-300, -300, -150, -242)):
+        want = o.moving(rect, bottoms)
+        for tray in ((0, 0, 1920, 40), (0, 0, 40, 1080), (1880, 0, 1920, 1080), (0, 0, 0, 0)):
+            assert o.moving(rect, tray) == want, (rect, tray)
+    assert o.moving((-20, 2000, 130, 2058), bottoms) == (0, 1022, 150, 1080)
+    assert o.moving((1900, 5, 2050, 63), bottoms) == (1770, 5, 1920, 63)
+    assert o.moving((100, 100, 250, 158), bottoms) == (100, 100, 250, 158)
+    # With a second screen, its margins follow the taskbar wherever that is: the launcher is then pinned
+    # to a strip of the first screen (recorded for the record; the remake keeps the rule, not that)
+    assert o.moving((100, 100, 250, 158), (-1920, 0, 0, 1080)) == (1770, 100, 1920, 158)
+    assert o.moving((1900, 5, 2050, 63), (0, -40, 1920, 0)) == (1770, 38, 1920, 96)
+    assert o.moving((100, 100, 250, 158), (1920, 0, 3840, 1080)) == (-148, 100, 2, 158)
+
+
+def launcher_drag_rects(size):
+    """Where a drag may have got the 150 x 58 launcher on a `size` screen: its top left from far off the
+    screen to well inside, and by the right and bottom edges, each side at the rule's boundaries."""
+    sw, sh = size
+    edges = sorted({-300, -21, -5, -4, 0, 4, 5, 6, 60, sw - 160, sw - 155, sw - 150, sw - 149, sw - 145, sw - 100,
+                    sw - 6, sw - 5, sw - 4, sw - 1, sw + 40})
+    lines = sorted({-300, -21, -5, -4, 0, 4, 5, 6, 60, sh - 68, sh - 63, sh - 58, sh - 57, sh - 53, sh - 20,
+                    sh - 6, sh - 5, sh - 4, sh - 1, sh + 40})
+    return [(left, top, left + 150, top + 58) for top in lines for left in edges]
+
+
+def launcher_lines():
+    """-> lines: layout, paint, menus, launch mapping and opening place of the ORIGINAL launcher."""
+    o = LauncherOracle()
+    window = next(a for name, a in o.startup if name == "CreateWindowExA")
+    lines = ["T %d %d" % tuple(window[4:6])]
+    buttons = o.buttons()
+    lines += ["B %d %d %d %d %d %d" % (i, b[1], b[2], b[3], b[4], b[0]) for i, b in enumerate(buttons)]
+    defaults = [a[2] for name, a in o.startup if name == "GetPrivateProfileIntA" and a[1].startswith("type")]
+    assert len(defaults) == 10
+    lines += ["Y %d %d" % (i, d) for i, d in enumerate(defaults)]     # what [launcher] type<n> says when absent
+    paint = o.message(0x000F)
+    assert len(paint) == 1
+    lines.append("P " + photo_blit_text(paint))
+    for button in range(10):
+        for state in LAUNCH_STATES:
+            face = o.draw_item(button, state)
+            assert len(face) == 1
+            lines.append("D %d %d %s" % (button, state, photo_blit_text(face)))
+    # The hit test as the user meets it: on a button it is the button's (a child window of the original's,
+    # a client pixel of the remake's), elsewhere the face's own answer
+    inside = [(0, 0), (149, 57), (12, 29), (24, 4), (25, 5), (48, 28), (121, 52), (145, 53), (149, 0)]
+    outside = [(-1, 0), (0, -1), (150, 0), (0, 58), (150, 58), (200, 200)]
+    assert all(o.hit_test(x, y) == 2 for x, y in inside) and all(o.hit_test(x, y) == -1 for x, y in outside)
+    for x, y in inside + outside:
+        on_button = any(b[1] <= x < b[1] + b[3] and b[2] <= y < b[2] + b[4] for b in buttons)
+        lines.append("H %d %d %d" % (x, y, 1 if on_button else o.hit_test(x, y)))
+    # A right press on a button (WM_RBUTTONDOWN, 0x204): the menu it loads and the entry its radio mark is
+    # on, for whatever is selected
+    for button, menu, first, last in LAUNCH_MENUS:
+        o.cursor = (300, 200)
+        events = o.button_message(button, 0x0204, o.button(button), 0)
+        radio = next(a for name, a in events if name == "CheckMenuRadioItem")
+        assert events[0] == ("LoadMenuA", [menu]) and radio[1:3] == [first, last] and radio[4] == 8      # MF_BYCOMMAND
+        track = next(a for name, a in events if name == "TrackPopupMenu")
+        assert track[1:4] == [0, 300, 200] and track[5] == o.button(button) and track[6] == 0
+        for type_ in LAUNCH_TYPES:
+            o.e.set_u32(o.G_TYPES + 4 * button, type_ & 0xFFFFFFFF)
+            events = o.button_message(button, 0x0204, o.button(button), 0)
+            radio = next(a for name, a in events if name == "CheckMenuRadioItem")
+            lines.append("R %d %d %d" % (button, type_, radio[3]))
+        # What its entries do, and what an entry that is not its does
+        for menu_id in range(40001, 40011):
+            o.set_types([2] * 10)
+            lines.append("C %d %d %d" % (button, menu_id, o.command(button, menu_id)))
+    # A click: the program of the selected variant, nothing for a variant the kind has not
+    for button in range(10):
+        for type_ in LAUNCH_TYPES:
+            o.set_types([0] * 10)
+            o.e.set_u32(o.G_TYPES + 4 * button, type_ & 0xFFFFFFFF)
+            events = o.launch(button)
+            run = [a for name, a in events if name == "ShellExecuteA"]
+            if run:
+                assert len(run) == 1 and run[0][0] == "open" and run[0][2] is None and run[0][4] == 1
+                lines.append("L %d %d %s %s" % (button, type_, run[0][1], run[0][3]))
+            else:
+                # the clocks hand an unknown variant to the default procedure, the other three just return
+                assert events in ([], [("DefWindowProcA", [o.hwnd, 0x0111, 2000 + button, 0])])
+                lines.append("L %d %d - -" % (button, type_))
+    # Where it opens: the saved place while the screen is as large as when it was saved, centred otherwise
+    for screen in LAUNCH_SCREENS:
+        for x, y in LAUNCH_PLACES:
+            for same in (True, False):
+                o.screen = screen
+                size = screen if same else (screen[0] + 1, screen[1] - 1)
+                o.ini = {} if x is None else {("launcher", "x"): x, ("launcher", "y"): y,
+                                               ("launcher", "desktopx"): size[0], ("launcher", "desktopy"): size[1]}
+                px, py = o.read_settings()
+                lines.append("O %s %s %s %s %d %d = %d %d" % (
+                    "-" if x is None else x, "-" if y is None else y, "-" if x is None else size[0],
+                    "-" if x is None else size[1], screen[0], screen[1], px, py))
+    # While it is dragged (WM_MOVING): the rectangle the original leaves wherever the drag has got it to
+    for screen in LAUNCH_DRAG_SCREENS:
+        o.screen = screen
+        tray = (0, screen[1] - 40, screen[0], screen[1])          # the taskbar along the bottom edge
+        for rect in launcher_drag_rects(screen):
+            lines.append("W %d %d %d %d %d %d = %d %d %d %d" % (rect + screen + o.moving(rect, tray)))
+    launcher_checks()
+    return lines
+
+
+def write_launcher():
+    write("launcher_frames.txt", [
+        "Golden vectors of the original LAUNCHER.EXE, recorded through tools/emu.py (its WinMain, window procedure,",
+        "the five procedures it subclassed its buttons with and its ini routines interpreted by Unicorn over a",
+        "handle-level GDI model).",
+        "T w h                      the window",
+        "B i x y w h id             button i (0 .. 9) in the window: an owner-drawn BUTTON with control id `id`.",
+        "                           Kinds in the order of their buttons: analog clock, digital clock, calendar,",
+        "                           calculator, mail checker, mascot, photo stand, wallpaper, sliding puzzle,",
+        "                           rounding puzzle - the last three of which are not in the archive",
+        "Y i default                 the variant of button i's kind selected while [launcher] type<i> is not there",
+        "P blit                     WM_PAINT: the background (102), whole",
+        "D i s blit                 WM_DRAWITEM of button i with itemState = s, relative to the button: the pressed",
+        "                           sheet (103) where ODS_SELECTED and ODS_FOCUS are both set (0x11), the shown sheet",
+        "                           (104) otherwise; every button its own tile of the sheet",
+        "H x y r                    the hit test as the user meets it: 1 on a button (a child window of the original's,",
+        "                           taking the click itself), 2 = dragged by everywhere else of the face (HTCAPTION),",
+        "                           -1 = outside.  The original's own window answered 2 for every point inside, buttons",
+        "                           included (asserted with every recording)",
+        "R i t check                a right click on button i (0, 1: the four clock sizes; 2, 3, 6: large / small) with",
+        "                           variant t selected: CheckMenuRadioItem's checked entry, 40002 + t for the clocks,",
+        "                           40006 + t otherwise (t is not looked at: an impossible one is asked for as it is)",
+        "C i id type                WM_COMMAND(id) to button i's procedure while variant 2 is selected: the variant it",
+        "                           keeps afterwards - the entry's own number for 40002 .. 40005 and 40006 .. 40007,",
+        "                           anything else goes to the BUTTON class and changes nothing",
+        "L i t file dir             a click on button i with variant t selected: the program the original started with",
+        "                           ShellExecute(\"open\", file, no parameters, dir, SW_SHOWNORMAL); \"- -\" = nothing (a",
+        "                           variant the kind has not)",
+        "O x y dx dy sw sh = px py  where it opens on a sw x sh screen: x, y of [launcher] while desktopx, desktopy are",
+        "                           the screen (dx, dy), the middle of the screen otherwise; \"-\" = the key is not there",
+        "                           (the default is used)",
+        "W l t r b sw sh = l t r b  while it is dragged (WM_MOVING, 0x216) on a sw x sh screen with the taskbar along",
+        "                           its bottom edge: the rectangle the original leaves where the drag has got the",
+        "                           150 x 58 launcher to",
+        "Recorded and asserted with every recording (the remake follows): WinMain takes a mutex \"Launcher\", plays",
+        "laun.wav (SND_FILENAME | SND_ASYNC), registers class \"Launcher\" (CS_HREDRAW | CS_VREDRAW, brush 6), reads",
+        "[launcher] x (default (sw - 150) / 2), y ((sh - 58) / 2), desktopx (sw), desktopy (sh) and type0 .. type9",
+        "(default 2 for the two clocks, 0 for the rest), makes the window WS_POPUP | WS_MINIMIZEBOX, titled with the",
+        "launcher's Japanese name (title.launcher of strings_ja.txt), at that place, 150 x 58, shows it and puts an icon",
+        "in the tray (NIF_MESSAGE | NIF_ICON | NIF_TIP, message 0x8064, the title as its tip).  WM_CREATE makes the ten",
+        "buttons WS_CHILD | WS_VISIBLE | BS_OWNERDRAW with a tooltip each (TTS_ALWAYSTIP; TTM_ADDTOOL with",
+        "TTF_IDISHWND | TTF_SUBCLASS, the button's label for its text), loads 102, 103, 104 and replaces the",
+        "procedures of buttons 0, 1, 2, 3 and 6 only.",
+        "A right press on a button that has a menu (WM_RBUTTONDOWN): LoadMenu, CheckMenuRadioItem(first, last,",
+        "first + t, MF_BYCOMMAND), TrackPopupMenu(sub-menu 0, no flags, at the cursor, for the button).  A left",
+        "press on the tray icon only raises the launcher; a right press on it raises it and opens menu 105, a right",
+        "click on the face (WM_NCRBUTTONUP) opens menu 105 without raising it.  Menu 105 is a bar of one",
+        "popup, a dummy, holding one entry, EXIT (40001), and it is that top level the original shows (no",
+        "GetSubMenu before its TrackPopupMenu, where the two variant menus get sub-menu 0); EXIT sends the",
+        "window WM_DESTROY: the ini gets x, y, type0 .. type9, desktopx,",
+        "desktopy (GetWindowRect's left and top, the screen's size), the three bitmaps are deleted, the icon is",
+        "taken out of the tray (NIM_DELETE) and WM_QUIT is posted.  The buttons' labels are the Japanese strings",
+        "accessory.* of the remake.",
+        "WM_MOVING (0x216): while the launcher is dragged, its rectangle - lParam - is kept inside the screen: a",
+        "side more than 5 pixels past an edge is put flush to that edge (left under 5 -> 0, top under 5 -> 0,",
+        "right over sw - 5 -> sw, bottom over sh - 5 -> sh; left and top first).  The margins it works with come",
+        "of the taskbar's rectangle and are 0 wherever the taskbar is on the one screen (asserted for it along",
+        "each edge and for none found).  With a second screen they follow the taskbar wherever that is and the",
+        "launcher is pinned to a strip of the first (asserted: a taskbar on a screen to the left pins it to",
+        "x 1770 .. 1920, one on a screen above at its bottom edge to y 38 .. 96).  The remake keeps the rule",
+        "over the rectangle of all the screens, and not that.",
+    ], launcher_lines())
+
+
 def main():
     crosscheck()
     wanted = sys.argv[1:]
@@ -2109,6 +2385,8 @@ def main():
         write_mascot()
     if not wanted or "mailcheck" in wanted:
         write_mailcheck()
+    if not wanted or "launcher" in wanted:
+        write_launcher()
 
 
 if __name__ == "__main__":

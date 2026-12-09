@@ -19,7 +19,8 @@ from pathlib import Path
 
 import pefile
 from unicorn import Uc, UcError, UC_ARCH_X86, UC_MODE_32, UC_HOOK_BLOCK, UC_HOOK_CODE, UC_HOOK_MEM_UNMAPPED, UC_HOOK_INTR
-from unicorn.x86_const import UC_X86_REG_ESP, UC_X86_REG_EBP, UC_X86_REG_EIP, UC_X86_REG_EAX, UC_X86_REG_FPCW
+from unicorn.x86_const import (UC_X86_REG_ESP, UC_X86_REG_EBP, UC_X86_REG_EIP, UC_X86_REG_EAX, UC_X86_REG_ECX,
+                               UC_X86_REG_FPCW)
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "extracted" / "YUKIKAZE"
@@ -94,6 +95,8 @@ STDCALL = {
     # ...and the mail checker: its POP3 socket (WSOCK32), its threads and its modeless settings dialog
     "WSAStartup": 2, "WSACleanup": 0, "gethostbyname": 1, "socket": 3, "htons": 1, "connect": 3, "recv": 4,
     "send": 4, "closesocket": 1, "GetExitCodeThread": 2, "CreateDialogParamA": 5, "IsDialogMessageA": 2,
+    # ...and the launcher: its buttons pass what they do not handle on to the BUTTON class's procedure
+    "CallWindowProcA": 5,
 }
 STDIO = {"fopen": 2, "fclose": 1, "fread": 4, "fwrite": 4, "fseek": 3, "ftell": 1, "fgets": 3, "fputs": 2,
          "fprintf": -1, "printf": -1, "sprintf": -1, "_snprintf": -1}
@@ -1970,6 +1973,274 @@ class MailCheckOracle:
         self.e.call(self.WINMAIN, [self.inst, 0, self.e.malloc(16), 1])
         assert self.e.balanced(), self.e.log[-3:]
         return list(self.events)
+
+
+class LauncherOracle:
+    """The original LAUNCHER.EXE, interpreted: WinMain's start-up, its window procedure, the five
+    subclassed button procedures and the two ini routines.
+
+    The launcher is one 150 x 58 popup: a background with ten owner-drawn BUTTONs in two rows of five
+    over it.  A click on a button starts the program its kind has selected - which of the four clock
+    sizes, which of the two calendars, ... - and a right click on a button opens the menu that selects
+    it (four sizes for the clocks, large/small for the calendar, the calculator and the photo stand,
+    nothing for the rest).  Everything is dragged by its face, which answers HTCAPTION."""
+
+    WINMAIN, WNDPROC = 0x4017F0, 0x401960
+    BUTTON_PROC = {0: 0x401290, 1: 0x4013B0, 2: 0x4014D0, 3: 0x4015C0, 6: 0x4016C0}
+    READ_SETTINGS, SAVE_SETTINGS = 0x401000, 0x401150
+    TRAY_ADD, TRAY_REMOVE = 0x402480, 0x4024F0       # thiscall: ecx = the NOTIFYICONDATA
+    G_X, G_Y, G_TYPES = 0x40A798, 0x40A79C, 0x40A7A0
+    G_BUTTON, G_TOOLTIP, G_NID, G_BITMAPS, G_INI = 0x40A934, 0x40A7DC, 0x40A960, 0x40A9B8, 0x40A804
+    BACKGROUND, PRESSED, SHOWN = 102, 103, 104
+    WM_NCHITTEST, WM_DRAWITEM, WM_RBUTTONDOWN, WM_NCRBUTTONUP = 0x0084, 0x002B, 0x0204, 0x00A4
+    WM_MOVING, WM_TRAY = 0x0216, 0x8064           # WM_MOVING: a rectangle is being dragged, lParam is its address
+    MENU_EXIT, MENU_SIZE_FIRST, MENU_BIG_FIRST, BUTTON_FIRST = 40001, 40002, 40006, 2000
+    ODS_SELECTED, ODS_FOCUS = 0x0001, 0x0010
+    TTM_ADDTOOLW = 0x0404
+    GWL_WPROC, GWL_HINSTANCE = 0xFFFFFFFC, 0xFFFFFFFA
+    DESKTOP, TRAY = 0x900, 0x901                   # the two windows FindWindowA / GetDesktopWindow answer
+
+    def __init__(self, ini=None, screen=(1920, 1080), folder="C:\\GAME\\", tray=(0, 1040, 1920, 1080)):
+        self.e = PeEmu("LAUNCHER.EXE")
+        self.hwnd, self.inst, self.paint_dc = 0x100, 0x400000, 0x777
+        self.screen, self.folder, self.ini = screen, folder, dict(ini or {})
+        self.rect = (0, 0, 150, 58)              # GetWindowRect's answer for the launcher
+        self.rects = {self.DESKTOP: (0, 0) + tuple(screen), self.TRAY: tuple(tray)}
+        self.cursor = (300, 200)
+        self.windows, self.events, self.menus, self.procs = [], [], {}, {}
+        self.gdi = GdiModel(self.e, lambda res_id: bitmap_size(self.e.pe, res_id))
+        self.e.on_api = self.api
+        self.startup = self.run_startup()
+        self.message(WM_CREATE, self.inst)
+        self.created = list(self.events)
+
+    def api(self, name, a):
+        e = self.e
+        if name == "GetWindowLongA":
+            return self.inst if a[1] == self.GWL_HINSTANCE else self.procs.get(a[0], 0)
+        if name == "SetWindowLongA":                                     # (window, GWL_WPROC, procedure)
+            old = self.procs.get(a[0], 0)
+            if a[1] == self.GWL_WPROC:
+                self.procs[a[0]] = a[2]
+                self.events.append((name, [a[0], _s32(a[2])]))
+            return old
+        if name == "wsprintfA":                                          # cdecl: (dest, format, ...)
+            esp = e.stub_esp
+            text, at, out = self.text(e.u32(esp + 8)), 12, ""
+            i = 0
+            while i < len(text):
+                if text[i] == "%" and i + 1 < len(text) and text[i + 1] in "ds":   # all the original ever uses
+                    out += str(_s32(e.u32(esp + at))) if text[i + 1] == "d" else self.text(e.u32(esp + at))
+                    at += 4
+                    i += 2
+                else:
+                    out += text[i]
+                    i += 1
+            data = out.encode("cp932") + b"\0"
+            e.wr(e.u32(esp + 4), data)
+            return len(out)
+        if name == "GetCurrentDirectoryA":
+            data = self.folder.encode("cp932")
+            e.wr(a[1], data + b"\0")
+            return len(data)
+        if name == "GetPrivateProfileIntA":
+            key = (self.text(a[0]), self.text(a[1]))
+            self.events.append((name, [key[0], key[1], _s32(a[2])]))
+            return int(self.ini[key]) if key in self.ini else _s32(a[2])
+        if name == "WritePrivateProfileStringA":
+            self.events.append((name, [self.text(v) if v else None for v in a[:3]]))
+            return 1
+        if name == "GetSystemMetrics":
+            return self.screen[a[0]] if 0 <= a[0] < 2 else 0
+        if name == "GetCursorPos":
+            e.wr(a[0], struct.pack("<ii", *self.cursor))
+            return 1
+        if name == "GetWindowRect":
+            e.wr(a[1], struct.pack("<4i", *self.rects.get(a[0], self.rect)))
+            return 1
+        if name == "SetRect":
+            e.wr(a[0], struct.pack("<4i", *[_s32(v) for v in a[1:5]]))
+            return 1
+        if name == "BeginPaint":
+            e.wr(a[1], struct.pack("<I", self.paint_dc))               # ps.hdc
+            return self.paint_dc
+        if name == "CreateWindowExA":
+            win = {"class": self.text(a[1]), "text": self.text(a[2]), "style": a[3], "x": _s32(a[4]), "y": _s32(a[5]),
+                   "w": _s32(a[6]), "h": _s32(a[7]), "parent": a[8], "id": a[9]}
+            win["hwnd"] = e.new_handle()
+            self.windows.append(win)
+            self.events.append((name, [win["class"], win["style"], win["x"], win["y"], win["w"], win["h"], win["id"], win["text"]]))
+            return win["hwnd"]
+        if name == "RegisterClassExA":                                   # WNDCLASSEXA: style +4, wndproc +8, brush +32, name +40
+            wc = a[0]
+            self.events.append((name, {"style": e.u32(wc + 4), "wndproc": e.u32(wc + 8), "brush": e.u32(wc + 32),
+                                       "class": self.text(e.u32(wc + 40))}))
+            return 1
+        if name == "SendMessageA":
+            if a[1] == self.TTM_ADDTOOLW:
+                ti = a[3]                                                # TOOLINFO: flags +4, hwnd +8, id +12, rect +16, text +36
+                self.events.append((name, [self.TTM_ADDTOOLW, e.u32(ti + 4), e.u32(ti + 12), list(struct.unpack("<4i", e.rd(ti + 16, 16))),
+                                           self.text(e.u32(ti + 36))]))
+                return 1
+            self.events.append((name, [_s32(v) for v in a]))
+            return 0
+        if name == "LoadMenuA":
+            menu = e.new_handle()
+            self.menus[menu] = a[1]
+            self.events.append((name, [a[1]]))
+            return menu
+        if name in ("CheckMenuRadioItem", "TrackPopupMenu"):
+            self.events.append((name, [_s32(v) for v in a]))
+            return 1
+        if name == "ShellExecuteA":
+            self.events.append((name, [self.text(a[1]) if a[1] else None, self.text(a[2]), self.text(a[3]) if a[3] else None,
+                                       self.text(a[4]) if a[4] else None, _s32(a[5])]))
+            return 42
+        if name == "Shell_NotifyIconA":
+            nid = a[1]
+            self.events.append((name, [a[0], {"size": e.u32(nid), "hwnd": e.u32(nid + 4), "id": e.u32(nid + 8),
+                                              "flags": e.u32(nid + 12), "message": e.u32(nid + 16),
+                                              "tip": self.text(nid + 24) if a[0] != 2 else None}]))
+            return 1
+        if name == "PlaySoundA":
+            self.events.append((name, [self.text(a[0]), a[2]]))
+            return 1
+        if name in ("LoadIconA", "LoadCursorA", "LoadBitmapA"):
+            if name != "LoadBitmapA":
+                self.events.append((name, [a[1]]))
+            return e.new_handle() if name != "LoadBitmapA" else self.gdi.api(name, a)
+        if name == "CreateMutexA":
+            self.events.append((name, [self.text(a[2])]))
+            return e.new_handle()
+        if name == "FindWindowA":
+            self.events.append((name, [self.text(a[0]) if a[0] else None]))
+            return self.TRAY if a[0] and self.text(a[0]) == "Shell_TrayWnd" else 0
+        if name in ("ShowWindow", "UpdateWindow", "DestroyMenu", "SetForegroundWindow", "PostQuitMessage", "ReleaseMutex",
+                    "CloseHandle", "DeleteObject", "DeleteDC", "EndPaint", "CallWindowProcA"):
+            self.events.append((name, [_s32(v) for v in a]))
+            return 1
+        if name == "GetDesktopWindow":
+            return self.DESKTOP
+        if name == "GetMessageA":                                        # no message is ever waiting: WM_QUIT at once
+            return 0
+        if name == "DefWindowProcA":
+            # the default hit test: inside the window's rectangle is its client area, outside nothing
+            if a[1] == self.WM_NCHITTEST:
+                x, y = _s32(a[3] & 0xFFFF), _s32((a[3] >> 16) & 0xFFFF)
+                return 1 if 0 <= x < self.rect[2] and 0 <= y < self.rect[3] else -1
+            return 1
+        return self.gdi.api(name, a)
+
+    def text(self, va):
+        return self.e.cstr(va, 520).decode("cp932", "replace") if va else ""
+
+    def message(self, msg, wparam=0, lparam=0):
+        """One message to the launcher's window procedure; -> [Blit] it drew."""
+        self.gdi.blits, self.events = [], []
+        self.e.call(self.WNDPROC, [self.hwnd, msg, wparam, lparam])
+        return list(self.gdi.blits)
+
+    # ------------------------------------------------------------------ start-up
+    def run_startup(self):
+        """WinMain up to its first GetMessage: the mutex, the sound, the window class, the ini, the
+        window, the tray icon; -> [event].  No message is delivered to the window meanwhile."""
+        self.events = []
+        self.e.call(self.WINMAIN, [self.inst, 0, self.e.malloc(16), 1])
+        assert self.e.balanced(), self.e.log[-3:]
+        return list(self.events)
+
+    def types(self):
+        """Which variant of each of the ten kinds is selected (type0 .. type9)."""
+        return [self.e.u32(self.G_TYPES + 4 * i) for i in range(10)]
+
+    def set_types(self, values):
+        for i, v in enumerate(values):
+            self.e.set_u32(self.G_TYPES + 4 * i, v & 0xFFFFFFFF)
+
+    def place(self):
+        return _s32(self.e.u32(self.G_X)), _s32(self.e.u32(self.G_Y))
+
+    def read_settings(self):
+        """WinMain's ini routine once more, with the ini and the screen as they are now; -> (x, y) it
+        decided, and the types."""
+        self.events = []
+        self.e.call(self.READ_SETTINGS)
+        assert self.e.balanced(), self.e.log[-3:]
+        return self.place()
+
+    def buttons(self):
+        """[(id, x, y, w, h, text)] of the ten BUTTON windows WM_CREATE made, in their order."""
+        return [(w["id"], w["x"], w["y"], w["w"], w["h"], w["text"]) for w in self.windows if w["class"] == "BUTTON"]
+
+    def bitmaps(self):
+        """Resource ids of the three bitmaps WM_CREATE loaded, in the order of their globals
+        (GdiModel hands a loaded bitmap out as 0x10000 + resource id)."""
+        return [self.e.u32(self.G_BITMAPS + 4 * i) - 0x10000 for i in range(3)]
+
+    def button(self, i):
+        return self.e.u32(self.G_BUTTON + 4 * i)
+
+    # ------------------------------------------------------------------ what it shows
+    def draw_item(self, button, state):
+        """WM_DRAWITEM for button `button` with DRAWITEMSTRUCT.itemState = `state`; -> [Blit]."""
+        dis = self.e.malloc(48)
+        self.e.wr(dis, struct.pack("<7I", 4, self.BUTTON_FIRST + button, 0, 1, state, self.button(button), self.paint_dc) +
+                  struct.pack("<4iI", 0, 0, 24, 24, 0))
+        return self.message(self.WM_DRAWITEM, self.BUTTON_FIRST + button, dis)
+
+    # ------------------------------------------------------------------ what it takes
+    def button_message(self, button, msg, wparam=0, lparam=0):
+        """A message to the procedure of the subclassed button `button` (0, 1, 2, 3 or 6); -> [event]."""
+        self.events = []
+        self.e.call(self.BUTTON_PROC[button], [self.button(button), msg, wparam, lparam])
+        return list(self.events)
+
+    def command(self, button, menu_id):
+        """A menu entry chosen over button `button`: WM_COMMAND to its own procedure; -> the type it keeps."""
+        self.button_message(button, WM_COMMAND, menu_id, 0)
+        return self.e.u32(self.G_TYPES + 4 * button)
+
+    def launch(self, button):
+        """A click on button `button`: WM_COMMAND to the window; -> [event]."""
+        self.message(WM_COMMAND, self.BUTTON_FIRST + button, 0)
+        return list(self.events)
+
+    def hit_test(self, x, y):
+        """WM_NCHITTEST at (x, y) in the window; -> the original's answer (signed, as Windows takes it)."""
+        self.e.call(self.WNDPROC, [self.hwnd, self.WM_NCHITTEST, 0, ((y & 0xFFFF) << 16) | (x & 0xFFFF)])
+        result = self.e.uc.reg_read(UC_X86_REG_EAX) & 0xFFFF
+        return result - 0x10000 if result & 0x8000 else result
+
+    def tray_click(self, mouse_message):
+        """The tray icon's callback (lParam = the mouse message); -> [event]."""
+        self.message(self.WM_TRAY, 7, mouse_message)
+        return list(self.events)
+
+    def save(self):
+        """What exit writes to the ini; -> [(key, value)]."""
+        self.events = []
+        self.e.call(self.SAVE_SETTINGS, [self.hwnd])
+        assert self.e.balanced(1), self.e.log[-3:]           # cdecl: its one argument is left for the caller
+        return [tuple(a[1:]) for name, a in self.events if name == "WritePrivateProfileStringA"]
+
+    def tray_remove(self):
+        """What WM_DESTROY does with the tray icon; -> [event]."""
+        self.events = []
+        self.e.uc.reg_write(UC_X86_REG_ECX, self.G_NID)
+        self.e.call(self.TRAY_REMOVE)
+        return list(self.events)
+
+    def moving(self, where, tray=None):
+        """WM_MOVING - the launcher is being dragged, lParam the address of its rectangle (l, t, r, b): the
+        rectangle the original leaves there.  The screen is `screen`'s; the taskbar's rectangle is `tray`
+        meanwhile (None: whatever the scenario set last)."""
+        self.rects[self.DESKTOP] = (0, 0) + tuple(self.screen)
+        if tray is not None:
+            self.rects[self.TRAY] = tuple(tray)
+        rect = self.e.malloc(16)
+        self.e.wr(rect, struct.pack("<4i", *where))
+        self.message(self.WM_MOVING, 8, rect)
+        return struct.unpack("<4i", self.e.rd(rect, 16))
 
 
 _cache = {}
