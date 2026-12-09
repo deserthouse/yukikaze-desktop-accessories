@@ -998,6 +998,152 @@ def write_calculator_keys():
     ], calc_key_lines() + calc_text_lines())
 
 
+# ---------------------------------------------------------------- photo stands
+
+from emu import PhotoStandOracle, _s32
+
+# (w, h) of the pictures whose paint plan is recorded: from a single pixel to far beyond the frame
+PHOTO_PICTURES = ((1, 1), (37, 23), (100, 100), (333, 111), (433, 333), (434, 334), (435, 334), (434, 335), (500, 400),
+                  (501, 401), (600, 50), (801, 601), (2000, 1500))
+SRCCOPY = 0xCC0020
+
+
+def photo_fields(b):
+    """One recorded blit as the tuple the vectors carry (x, y, sx, sy signed: a picture larger than the
+    canvas starts off it)."""
+    return (_s32(b.x), _s32(b.y), b.w, b.h, b.bmp, _s32(b.sx), _s32(b.sy), b.rop)
+
+
+def photo_blit_text(plan):
+    return " ".join("%d,%d,%d,%d,%d,%d,%d,%x" % b for b in plan)
+
+
+def photo_checks():
+    """What the originals do about their menu, tray icon, EXIT plate and picture files - asserted, one
+    stand after another, as the remake follows it."""
+    for v in (1, 2):
+        o = PhotoStandOracle(v)
+        o.frame(2)
+        menu = o.menu()
+        assert [name for name, _ in menu] == ["CheckMenuRadioItem", "TrackPopupMenu"]
+        assert menu[0][1][1:] == [40002, 40004, 40004, 8]                 # the entry of the style shown is the radio's
+        popup = menu[1][1]
+        assert popup[1] == 0 and popup[2:4] == [300, 200] and popup[5] == o.hwnd   # no flags, at the cursor, for the window
+        assert [name for name, _ in o.tray(0x201)] == ["SetForegroundWindow"]            # a click: the window is raised
+        assert [name for name, _ in o.tray(0x204)] == ["SetForegroundWindow", "CheckMenuRadioItem",
+                                                        "TrackPopupMenu"]
+        assert [name for name, _ in o.plate_click()] == ["DestroyWindow"]               # a click on the plate closes it
+        picked = o.pick("P", (300, 200))                                     # a bitmap: kept and shown
+        assert (picked["file"], picked["picture"], picked["size"], picked["repaint"]) == ("P", True, (300, 200), True)
+        dialog = next(a for name, a in o.events if name == "GetOpenFileNameA")
+        assert dialog == {"filter": ["ビットマップ ファイル (*.bmp)", "*.bmp"], "defext": "bmp", "flags": 0x1004,
+                          "size": 0x104}
+        cancelled = o.pick()                                                 # cancelled: nothing changes
+        assert (cancelled["file"], cancelled["picture"], cancelled["repaint"]) == ("P", True, False)
+        assert "LoadImageA" not in [name for name, _ in o.events]
+        broken = o.pick("B", None)                                           # one it cannot load: kept, and the frame white
+        assert (broken["file"], broken["picture"], broken["repaint"]) == ("B", False, True)
+        assert [a for name, a in o.events if name == "LoadImageA"] == [["B", None]]
+        saved = [a[1:] for name, a in o.destroy() if name == "WritePrivateProfileStringA"]
+        assert saved == [["x", "0"], ["y", "0"], ["type", "2"], ["file", "B"], ["desktopx", "1920"], ["desktopy", "1080"]]
+
+
+def photo_lines():
+    """-> lines: layout, EXIT plate, paint plans and hit test of the ORIGINAL photo stands."""
+    lines = []
+    for v in (1, 2):
+        first = len(lines)
+        o = PhotoStandOracle(v)
+        w, h = o.size()
+        assert (w, h) == o.SIZE[v]
+        table = o.table()
+        plate = o.plate()
+        assert plate["id"] == 100 and plate["rect"] == tuple(table[0][:4])     # it opens in the first style
+        pitch = o.paint(1)[0].sx                     # the upright strips of the second style: one pitch along
+        paints = 2
+        for style in range(3):
+            x, y, pw, ph, row = table[style]
+            other = PhotoStandOracle(v)
+            moved = other.frame(style or 1)          # the menu entry of another style moves the plate ...
+            assert moved["type"] == (style or 1) and moved["move"] == tuple(table[style or 1][:4]) and moved["repaint"]
+            if style == 0:
+                moved = other.frame(0)
+                assert moved["type"] == 0 and moved["move"] == (x, y, pw, ph) and moved["repaint"]
+            again = other.frame(other.e.u32(other.G_TYPE))     # ... the entry of the style shown does nothing
+            assert again["move"] is None and not again["repaint"]
+            assert len(o.draw_item(style, False)) == len(o.draw_item(style, True)) == 1
+            faces = [photo_fields(o.draw_item(style, selected)[0]) for selected in (False, True)]
+            assert faces[0] == (0, 0, pw, ph, o.PLATE, 0, row, SRCCOPY), (v, style, faces[0])
+            assert faces[1] == (0, 0, pw, ph, o.PLATE, pw + 1, row, SRCCOPY), (v, style, faces[1])   # a column right
+            lines.append("R %d %d %d %d %d %d" % (v, style, x, y, pw, ph))
+            for selected in (0, 1):
+                lines.append("D %d %d %d %s" % (v, style, selected, photo_blit_text([faces[selected]])))
+            plans = [(None, o.paint(style))] + [(p, o.paint(style, p)) for p in PHOTO_PICTURES]
+            paints += len(plans)
+            for picture, plan in plans:
+                head = photo_fields(plan[-1])
+                assert head == (0, 0, w, h, None, 0, 0, SRCCOPY)             # the back buffer goes to the window
+                rest = [photo_fields(b) for b in plan[:-1]]
+                picture_blit = None
+                if picture is not None:
+                    picture_blit, rest = rest[0], rest[1:]
+                    dx, dy = w - picture[0], h - picture[1]
+                    # centred at its own size; a half that does not split is truncated towards zero, as C divides
+                    at = (dx // 2 + (dx < 0 and dx % 2), dy // 2 + (dy < 0 and dy % 2))
+                    assert picture_blit == at + picture + (o.PICTURE, 0, 0, SRCCOPY), (v, style, picture, picture_blit)
+                left, right, top, bottom = rest
+                strip = left[2]
+                assert left == (0, 0, strip, h, 102, pitch * style, 0, SRCCOPY), (v, style, left)
+                assert right == (w - strip, 0, strip, h, 102, pitch * style + strip, 0, SRCCOPY), (v, style, right)
+                assert top == (strip, 0, w, strip, 103, 0, pitch * style, SRCCOPY), (v, style, top)
+                assert bottom == (strip, h - strip, w, strip, 103, 0, pitch * style + strip, SRCCOPY), (v, style, bottom)
+                head_text = "P %d %d " % (v, style) if picture is None else "Q %d %d %d %d " % ((v, style) + picture)
+                lines.append(head_text + photo_blit_text(([picture_blit] if picture_blit else []) + rest))
+        # The across strips are blitted the window's full width from a narrower bitmap: GDI copies what the
+        # bitmap holds and leaves the rest alone (tests/gdi_oob.py), so the upright strips stay whole under them.
+        assert sorted((b.x, b.y, b.w, b.h, b.bmp) for b in o.gdi.out_of_bounds) == sorted(
+            [(strip, 0, w, strip, 103), (strip, h - strip, w, strip, 103)] * paints)
+        lines.insert(first, "T %d %d %d %d %d" % (v, w, h, strip, pitch))
+        inside = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (strip, strip), (w - strip - 1, h - strip - 1), (1, h - 2)]
+        outside = [(-1, 0), (0, -1), (w, 0), (0, h), (w + 50, h + 50)]
+        assert all(not (table[0][0] <= x < table[0][0] + table[0][2] and table[0][1] <= y < table[0][1] + table[0][3])
+                   for x, y in inside)
+        assert [o.hit_test(x, y) for x, y in inside] == [2] * len(inside)      # dragged by everywhere: the plate ...
+        assert [o.hit_test(x, y) for x, y in outside] == [-1] * len(outside)   # ... was a child window
+        lines += ["H %d %d %d %d" % (v, x, y, r) for (x, y), r in zip(inside, [2] * len(inside))]
+        lines += ["H %d %d %d %d" % (v, x, y, r) for (x, y), r in zip(outside, [-1] * len(outside))]
+    photo_checks()
+    return lines
+
+
+def write_photostand():
+    write("photostand_frames.txt", [
+        "Golden vectors of the original PHOTOSTAND<n>.EXE, recorded through tools/emu.py (its window procedure",
+        "interpreted by Unicorn over a handle-level GDI model).",
+        "T v w h strip pitch       the window; its frame is four strips `strip` wide, and style i (0..2) reads its",
+        "                          upright strips (102) at x = pitch*i and pitch*i + strip, its across strips (103) at",
+        "                          y = pitch*i and pitch*i + strip",
+        "R v i x y w h             the EXIT plate (an owner-drawn BUTTON, id 100) in frame style i",
+        "D v i s blit              its look, s 0 = shown / 1 = pressed (one column to the right), relative to the",
+        "                          plate's own window",
+        "P v i blits               WM_PAINT for style i with no picture: left, right, top and bottom strips",
+        "Q v i pw ph blits         WM_PAINT for style i with a picture of pw x ph (bmp 1000), centred at its own",
+        "                          size - a half that does not split is truncated towards zero, a larger picture",
+        "                          is cropped by the frame.  Without the final blit of the back buffer to the window.",
+        "H v x y r                 hit test: 2 = dragged by (HTCAPTION; the plate was a child window), -1 = outside",
+        "The across strips are blitted the window's full width from a narrower bitmap: GDI copies what the bitmap",
+        "holds and leaves the rest alone (tests/gdi_oob.py), so the upright strips stay whole under them.",
+        "Recorded and asserted with every recording (the remake follows): a right click - WM_NCRBUTTONDOWN, as the",
+        "face answers HTCAPTION - and the tray icon's right click open the menu, CheckMenuRadioItem(40002, 40004,",
+        "40002 + style, MF_BYCOMMAND) then TrackPopupMenu(sub-menu 0, at the cursor); a click on the tray icon only",
+        "raises the window; a click on the plate closes the window; the entry of the style shown does nothing.",
+        "The menu's 'choose a picture' entry asks for *.bmp (default extension bmp, OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST),",
+        "keeps the path even when the file cannot be loaded (the frame is then white) and changes nothing when cancelled.",
+        "On exit the ini section photostand<n> gets x, y, type, file, desktopx, desktopy; a new stand opens centred on the",
+        "screen, first style, no picture (nothing was shipped to show).",
+    ], photo_lines())
+
+
 def main():
     crosscheck()
     wanted = sys.argv[1:]
@@ -1015,6 +1161,8 @@ def main():
     if not wanted or "calculator" in wanted:
         write_calculator_frames()
         write_calculator_keys()
+    if not wanted or "photostand" in wanted:
+        write_photostand()
 
 
 if __name__ == "__main__":

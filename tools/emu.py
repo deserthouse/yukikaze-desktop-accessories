@@ -59,7 +59,7 @@ STDCALL = {
     "GetLocalTime": 1, "GetSystemTime": 1, "Sleep": 1, "CreateThread": 6, "CloseHandle": 1,
     "CreateMutexA": 3, "ReleaseMutex": 1, "GetPrivateProfileIntA": 4, "GetPrivateProfileStringA": 6,
     "WritePrivateProfileStringA": 4, "GetCurrentDirectoryA": 2, "SetForegroundWindow": 1,
-    "GetModuleFileNameA": 3, "SetWindowPos": 7, "ShowWindow": 2, "UpdateWindow": 1, "MoveWindow": 7,
+    "GetModuleFileNameA": 3, "SetWindowPos": 7, "ShowWindow": 2, "UpdateWindow": 1, "MoveWindow": 6,
     "GetAsyncKeyState": 1, "GetKeyState": 1, "GetKeyboardState": 1, "WindowFromPoint": 2,
     "GetWindow": 2, "GetClassNameA": 3, "GetParent": 1, "IsWindow": 1, "SetFocus": 1,
     "RegOpenKeyExA": 5, "RegQueryValueExA": 6, "RegCloseKey": 1, "CreateFontIndirectA": 1, "CreateFontA": 14,
@@ -88,6 +88,8 @@ STDCALL = {
     "GetCurrentProcess": 0, "WriteFile": 5, "ReadFile": 5, "HeapReAlloc": 4, "TerminateProcess": 2,
     "VirtualFree": 3, "VirtualAlloc": 4, "GetVersionExA": 1, "GetEnvironmentVariableA": 4, "GetModuleHandleA": 1,
     "GetProcAddress": 2,
+    # ...and the photo stands: their picture files and their menu's radio items
+    "LoadImageA": 6, "GetOpenFileNameA": 1, "CheckMenuRadioItem": 5,
 }
 STDIO = {"fopen": 2, "fclose": 1, "fread": 4, "fwrite": 4, "fseek": 3, "ftell": 1, "fgets": 3, "fputs": 2,
          "fprintf": -1, "printf": -1, "sprintf": -1, "_snprintf": -1}
@@ -338,8 +340,10 @@ class GdiModel:
 
     LoadBitmapA handles are 0x10000 + resource id; every CreateCompatibleDC gets its own handle and
     remembers its selected object; BitBlt is reported as a Blit resolved against the selection of its
-    source DC.  Blits whose source rectangle leaves the bitmap are flagged in `out_of_bounds` - what
-    GDI reads there is undefined, so such a blit is an original defect rather than a spec."""
+    source DC.  Blits whose source rectangle leaves the bitmap are flagged in `out_of_bounds` - GDI's
+    answer there is undefined by contract, but measured on this machine (Windows 11, a DIB section and
+    a compatible bitmap alike: tests/gdi_oob.py, run by tools/test.py) it copies what the bitmap holds and
+    leaves the rest of the destination alone, which is what the reference frames assume."""
 
     def __init__(self, e, size_of=None):
         self.e = e
@@ -890,6 +894,265 @@ class CalculatorOracle:
         e.wr(vb, b.encode("latin-1") + b"\0")
         ret = e.call(self.COMPUTE, [dest, va, vb, op])
         return e.cstr(dest, 64).decode("latin-1"), _s32(ret)
+
+
+class PhotoStandOracle:
+    """The original PHOTOSTAND<n> window procedure, interpreted over the handle-level GDI model.
+
+    PHOTOSTAND1 and PHOTOSTAND2 are the same code; they differ in constants (the window's size, the
+    strips' width, the EXIT plate's rectangles).
+
+    A photo stand is a frame of four strips around a picture: the picture a BMP file holds, centred
+    on the canvas at its own size (a larger one is cropped by the frame) - or plain white until a
+    file is chosen.  The EXIT plate is an owner-drawn BUTTON: draw_item() is the WM_DRAWITEM it
+    answered, plate_click() the WM_COMMAND a click on it sent (which closes the window).
+    settings() is what WinMain read from the ini before the window existed, frame() runs the
+    WM_COMMAND of a menu entry 'フレーム１..３', pick() the one of '画像選択'.
+    """
+
+    WNDPROC, READ_SETTINGS, SAVE_SETTINGS = 0x4014A0, 0x401000, 0x401160
+    TABLE = 0x407088                    # per frame style: the plate's x, y, w, h and the row of its pressed look
+    SIZE = {1: (500, 400), 2: (300, 240)}   # the window (= what size() reads off its back buffer)
+    G_X, G_Y = 0x4095A8, 0x4095AC       # where the window opens
+    G_FILE, G_PICTURE, G_BITMAP = 0x409738, 0x409718, 0x409720      # the path (ANSI, 260), the HBITMAP, its BITMAP
+    G_PLATE, G_TYPE = 0x4096B4, 0x409840                             # the plate's window, the frame style
+    PLATE, STRIPS_UPRIGHT, STRIPS_ACROSS = 101, 102, 103
+    PICTURE = 1000                    # how a recorded blit names the user's picture (its handle reads as 0x10000)
+    WM_CREATE, WM_DESTROY, WM_PAINT, WM_DRAWITEM, WM_NCHITTEST, WM_COMMAND = (0x0001, 0x0002, 0x000F, 0x002B, 0x0084,
+                                                                              0x0111)
+    WM_NCRBUTTONDOWN, WM_TRAY = 0x00A4, 0x8064
+    PLATE_CLICK, PICK, FRAME_FIRST = 100, 40001, 40002
+    LR_LOADFROMFILE = 0x10
+
+    def __init__(self, variant, ini=None, screen=(1920, 1080)):
+        self.variant = variant
+        self.e = PeEmu("PHOTOSTAND/PHOTOSTAND%d.EXE" % variant)
+        self.hwnd, self.inst, self.paint_dc = 0x100, 0x400000, 0x777
+        self.rect = (0, 0) + self.SIZE[variant]     # GetWindowRect's answer, for the default hit test
+        self.screen, self.folder, self.ini = screen, "C:\\GAME\\", dict(ini or {})
+        self.pictures = {}              # path -> (w, h) of the bitmap LoadImageA makes of that file
+        self.pick_answer = None         # what GetOpenFileNameA answers: a path, or None = cancelled
+        self.cursor = (300, 200)
+        self.windows, self.events = [], []
+        self.gdi = GdiModel(self.e, lambda res_id: bitmap_size(self.e.pe, res_id))
+        self.e.on_api = self.api
+        # as WinMain leaves it before the window exists: no file, then whatever the ini says
+        self.e.wr(self.G_FILE, b"no\0" + b"\0" * 0x102)
+        self.events = []
+        self.e.call(self.READ_SETTINGS)
+        self.start_reads = list(self.events)
+        self.start = self.settings()
+        self.message(WM_CREATE, self.inst)
+
+    def api(self, name, a):
+        e = self.e
+        if name == "GetWindowLongA":
+            return self.inst if a[1] == 0xFFFFFFFA else 0            # GWL_HINSTANCE
+        if name == "wsprintfA":                                      # cdecl: (dest, format, ...)
+            esp = e.stub_esp
+            text, at, out = self.cstr(e.u32(esp + 8)).decode("cp932"), 12, ""
+            i = 0
+            while i < len(text):
+                if text[i] == "%" and i + 1 < len(text) and text[i + 1] in "ds":   # all the originals ever use
+                    out += str(_s32(e.u32(esp + at))) if text[i + 1] == "d" else self.cstr(e.u32(esp + at)).decode("cp932")
+                    at += 4
+                    i += 2
+                else:
+                    out += text[i]
+                    i += 1
+            e.wr(e.u32(esp + 4), out.encode("cp932") + b"\0")
+            return len(out)
+        if name == "GetCurrentDirectoryA":
+            data = self.folder.encode("cp932")
+            e.wr(a[1], data + b"\0")
+            return len(data)
+        if name == "GetPrivateProfileIntA":
+            key = (self.cstr(a[0]).decode("cp932"), self.cstr(a[1]).decode("cp932"))
+            self.events.append((name, [key[0], key[1], _s32(a[2])]))
+            return int(self.ini[key]) if key in self.ini else _s32(a[2])
+        if name == "GetPrivateProfileStringA":
+            key = (self.cstr(a[0]).decode("cp932"), self.cstr(a[1]).decode("cp932"))
+            self.events.append((name, [key[0], key[1], self.cstr(a[2]).decode("cp932") if a[2] else ""]))
+            text = self.ini.get(key, self.cstr(a[2]) if a[2] else b"")
+            text = text if isinstance(text, bytes) else text.encode("cp932")
+            e.wr(a[3], text + b"\0")
+            return len(text)
+        if name == "WritePrivateProfileStringA":
+            self.events.append((name, [self.cstr(v).decode("cp932", "replace") if v else None for v in a[:3]]))
+            return 1
+        if name == "GetSystemMetrics":
+            return self.screen[a[0]] if 0 <= a[0] < 2 else 0
+        if name == "GetCursorPos":
+            e.wr(a[0], struct.pack("<ii", *self.cursor))
+            return 1
+        if name == "BeginPaint":
+            e.wr(a[1], struct.pack("<I", self.paint_dc))            # ps.hdc
+            return self.paint_dc
+        if name == "CreateWindowExA":
+            win = {"class": e.cstr(a[1], 64).decode("ascii", "replace"),
+                   "style": a[3], "x": _s32(a[4]), "y": _s32(a[5]), "w": _s32(a[6]), "h": _s32(a[7]),
+                   "parent": a[8], "id": a[9]}
+            win["hwnd"] = e.new_handle()
+            self.windows.append(win)
+            self.events.append((name, [win["class"], win["style"], win["x"], win["y"], win["w"], win["h"], win["id"]]))
+            return win["hwnd"]
+        if name == "RegisterClassExA":
+            wc = a[0]                                                 # WNDCLASSEXA: wndproc +8, name +40
+            self.events.append((name, [e.cstr(e.u32(wc + 40)).decode("ascii", "replace")]))
+            return 1
+        if name == "MoveWindow":
+            self.events.append((name, [_s32(v) for v in a]))
+            for win in self.windows:
+                if win["hwnd"] == a[0]:
+                    win["x"], win["y"], win["w"], win["h"] = _s32(a[1]), _s32(a[2]), _s32(a[3]), _s32(a[4])
+            return 1
+        if name == "LoadImageA" and a[5] & self.LR_LOADFROMFILE:
+            path = self.cstr(a[1]).decode("cp932")
+            size = self.pictures.get(path)
+            self.events.append((name, [path, size]))
+            if size is None:
+                return 0                                             # no such file, or not a bitmap: LoadImage answers NULL
+            self.picture_size = size
+            return 0x20000
+        if name == "GetObjectA" and a[0] == 0x20000:
+            w, h = self.picture_size
+            e.wr(a[2], struct.pack("<4lHH", 0, w, h, w * 4, 1, 24) + struct.pack("<I", 0))   # BITMAP
+            return a[1]
+        if name == "GetOpenFileNameA":
+            ofn = a[0]
+            strings = []                                              # the filter's pairs, up to the empty pair
+            at = e.u32(ofn + 12)
+            while at and e.cstr(at, 80):
+                strings.append(self.cstr(at, 80).decode("cp932"))
+                at += len(e.cstr(at, 80)) + 1
+            self.events.append((name, {"filter": strings, "defext": self.cstr(e.u32(ofn + 60), 16).decode("cp932"),
+                                       "flags": e.u32(ofn + 52), "size": e.u32(ofn + 32)}))
+            if self.pick_answer is None:
+                return 0                                              # cancelled
+            data = self.pick_answer.encode("cp932") + b"\0"
+            assert len(data) <= e.u32(ofn + 32), "the picked path does not fit what the original asked for"
+            e.wr(e.u32(ofn + 28), data)
+            return 1
+        if name == "Shell_NotifyIconA":
+            nid = a[1]
+            self.events.append((name, [_s32(a[0]), e.u32(nid + 16), self.cstr(nid + 24, 128).decode("cp932", "replace")]))
+            return 1
+        if name in ("CheckMenuRadioItem", "TrackPopupMenu"):
+            self.events.append((name, [_s32(v) for v in a]))
+            return 1
+        if name in ("LoadMenuA", "GetSubMenu", "LoadIconA", "LoadCursorA", "CreateMutexA"):
+            return e.new_handle()
+        if name in ("DestroyWindow", "PostQuitMessage", "InvalidateRect", "DeleteObject", "DeleteDC", "ReleaseDC",
+                    "SetForegroundWindow", "ReleaseMutex", "CloseHandle", "PatBlt", "EndPaint"):
+            self.events.append((name, [_s32(v) for v in a]))
+            return 1
+        if name == "DefWindowProcA":
+            # the default hit test: inside the window's rectangle is its client area, outside nothing
+            if a[1] == self.WM_NCHITTEST:
+                x, y = _s32(a[3] & 0xFFFF), _s32((a[3] >> 16) & 0xFFFF)
+                return 1 if 0 <= x < self.rect[2] and 0 <= y < self.rect[3] else -1
+            return 1
+        return self.gdi.api(name, a)
+
+    def cstr(self, va, maxlen=520):
+        return self.e.cstr(va, maxlen) if va else b""
+
+    def message(self, msg, wparam=0, lparam=0):
+        self.gdi.blits, self.events = [], []
+        self.e.call(self.WNDPROC, [self.hwnd, msg, wparam, lparam])
+        return [b._replace(bmp=self.PICTURE) if b.bmp == 0x10000 else b for b in self.gdi.blits]
+
+    # ------------------------------------------------------------------ what it keeps
+    def text(self, va):
+        return self.e.cstr(va, 260).decode("cp932", "replace")
+
+    def settings(self):
+        """Where the window opens, with which frame style and which picture file."""
+        e = self.e
+        return {"x": _s32(e.u32(self.G_X)), "y": _s32(e.u32(self.G_Y)), "type": e.u32(self.G_TYPE),
+                "file": self.text(self.G_FILE)}
+
+    def table(self):
+        """[(x, y, w, h, pressed_row)] of the EXIT plate, per frame style."""
+        return [struct.unpack("<5i", self.e.rd(self.TABLE + 20 * i, 20)) for i in range(3)]
+
+    def plate(self):
+        """The EXIT plate's window: its id and where it last was moved to."""
+        win = next(w for w in self.windows if w["class"] == "BUTTON")
+        return {"id": win["id"], "rect": (win["x"], win["y"], win["w"], win["h"])}
+
+    # ------------------------------------------------------------------ what it shows
+    def paint(self, type, picture=None):
+        """One WM_PAINT for frame style `type` (0..2) with a picture of `picture` = (w, h) pixels, or
+        with none; -> [Blit] into the back buffer, the last one carrying the buffer to the window."""
+        self.e.set_u32(self.G_TYPE, type)
+        self.e.set_u32(self.G_PICTURE, 0x20000 if picture else 0)
+        if picture:
+            w, h = picture
+            self.e.wr(self.G_BITMAP, struct.pack("<4lHH", 0, w, h, w * 4, 1, 24) + struct.pack("<I", 0))
+        blits = self.message(WM_PAINT)
+        assert not any(name == "LoadImageA" for name, _ in self.events)
+        return blits
+
+    def size(self):
+        """(w, h) of the window, as its back buffer measures."""
+        last = self.paint(0)[-1]
+        return last.w, last.h
+
+    def draw_item(self, type, selected):
+        """WM_DRAWITEM for the EXIT plate of frame style `type`, shown pressed or not; -> [Blit]."""
+        self.e.set_u32(self.G_TYPE, type)
+        plate = next(w for w in self.windows if w["class"] == "BUTTON")
+        dis = self.e.malloc(48)                                       # DRAWITEMSTRUCT
+        self.e.wr(dis, struct.pack("<7I", 4, plate["id"], 0, 1, 1 if selected else 0, plate["hwnd"], self.paint_dc) +
+                  struct.pack("<4iI", 0, 0, 0, 0, 0))
+        return self.message(self.WM_DRAWITEM, self.PLATE_CLICK, dis)
+
+    # ------------------------------------------------------------------ what it takes
+    def frame(self, type):
+        """The menu entry of frame style `type`: the plate moves to its place; -> where it went."""
+        self.message(WM_COMMAND, self.FRAME_FIRST + type, 0)
+        moves = [a for name, a in self.events if name == "MoveWindow"]
+        return {"type": self.e.u32(self.G_TYPE), "move": tuple(moves[-1][1:5]) if moves else None,
+                "repaint": any(name == "InvalidateRect" for name, _ in self.events)}
+
+    def pick(self, path=None, size=None):
+        """'画像選択': the file dialog answers `path` (or is cancelled when None); a file of `size`
+        = (w, h) is a bitmap the original can load, of None one it cannot; -> what it keeps afterwards."""
+        self.pick_answer = path
+        if path is not None:
+            self.pictures[path] = size
+        self.message(WM_COMMAND, self.PICK, 0)
+        return {"file": self.text(self.G_FILE), "picture": self.e.u32(self.G_PICTURE) != 0, "size": self.picture_size,
+                "repaint": any(name == "InvalidateRect" for name, _ in self.events)}
+
+    def plate_click(self):
+        """A click on the EXIT plate; -> [event]."""
+        self.message(WM_COMMAND, self.PLATE_CLICK, 0)
+        return list(self.events)
+
+    def menu(self):
+        """WM_NCRBUTTONDOWN (what a right click arrives as: the face answers HTCAPTION); -> [event]."""
+        self.message(self.WM_NCRBUTTONDOWN, 2, 0)
+        return list(self.events)
+
+    def tray(self, mouse_message):
+        """The tray icon's callback (lParam = the mouse message); -> [event]."""
+        self.message(self.WM_TRAY, 1, mouse_message)
+        return list(self.events)
+
+    def hit_test(self, x, y):
+        """WM_NCHITTEST at (x, y) in the window; -> the original's answer (signed, as Windows takes it)."""
+        self.cursor = (x, y)
+        self.e.call(self.WNDPROC, [self.hwnd, self.WM_NCHITTEST, 0, ((y & 0xFFFF) << 16) | (x & 0xFFFF)])
+        result = self.e.uc.reg_read(UC_X86_REG_EAX) & 0xFFFF
+        return result - 0x10000 if result & 0x8000 else result
+
+    def destroy(self):
+        """WM_DESTROY: settings saved, objects deleted, tray icon removed, quit posted; -> [event]."""
+        self.message(WM_DESTROY, 0, 0)
+        return list(self.events)
+
 
 _cache = {}
 
