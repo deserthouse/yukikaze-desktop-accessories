@@ -46,6 +46,7 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py memo_exact memo_flow memo_import   # 备忘：对拍 / 真实控件流程 / 导入
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py calendar_exact calendar_langs   # 月历：三语像素对拍（需原件 + unicorn）/ 三语美术截图
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py calc_exact calc_shots   # 计算器：像素对拍 + 与原版一致的序列（需原件 + unicorn）/ 三语截图
+.venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py photo_exact photo_shots   # 相架：像素对拍（需原件 + unicorn）/ 三语截图
 .venv/Scripts/python.exe -I -X utf8 tools/emu.py <变体> <时> <分> <秒>    # 原版 ANALOG WM_PAINT 的指针多边形
 ```
 
@@ -61,7 +62,7 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 - 色键素材：只有与 (0,0) 像素**完全相同**的颜色透明（与原版窗口区域逐扫描线判定一致）。
 - 对话框模板用代码生成（`app::DialogTemplate`），文案全部来自 `src/i18n/strings_{ja,zh,en}.txt`
   （`tools/gen_strings.py` 生成 `strings_gen.*`，三文件键集必须一致）。
-- 文本键不能叫 `small` / `hyper`（rpcndr.h 的宏）。
+- 文本键不能叫 `small` / `hyper`（rpcndr.h 的宏）；代码标识符同理，`near` 也在其列。
 - 原版 `fsin/fcos` 运行在 MSVC 控制字 `0x27F`（53 位）下；Unicorn 默认控制字是 0（24 位），录制前必须设置。
 - 记录器 `tools/emu.py` 的 stdcall 参数表必须准确（BitBlt 是 9 个参数）：错了不会当场报错。参考侧的
   工具也会错——先验证仪器，再下根因结论。
@@ -99,3 +100,24 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 - 程序日志行 `calculator: powered= display= b= c= m= e= held=` 是截图台读取状态的接口（`CALC_LINE`）；
   E 标志 1 = 亮，问原版的绘制代码时要传 `flag_e = 0`（它的约定是 0 = 亮、0xFF = 灭）。
 - 截图台的 `--show on` 让计算器跳过启动画面、`--show splash` 永不通电；断言缩放后的窗口尺寸要四舍五入。
+- 相架（`src/accessories/photostand_model.*` 是无窗口的几何，`photostand.*` 是窗口）：窗口**整面不透明**
+  （原版窗口不透明、条带用 SRCCOPY 直贴），三张位图一律 `CLR_INVALID` 加载，没有色键。合成顺序是原版的
+  WM_PAINT：白底 → 图片（按它**显示的尺寸**取位置，所以放得下的与原版同位）→ 四条边带 → EXIT 牌的面貌。
+  横条带的 blit 比位图宽，超出源的部分 GDI 不动（`tests/gdi_oob.py` 实测），参考帧也从全白画布起。
+  放不下开口的图片由 `PlacePicture` 等比缩进开口（原版是让边框裁掉）。
+- 相架的设置节 `photostand1/2` 沿用原版键名：`type` = 边框（0–2），`file` = 图片路径（读不出来也留着）。
+  `--show picture=<路径>` 走通"选完之后"的流程（真实的文件对话框在私有桌面上驱动不了，同备忘导入）。
+  日志行 `photostand: style= picture= WxH at x,y file= plate=` 是截图台的读数接口（`PHOTO_LINE`）。
+- **图片读取走 WIC，接口是手写声明的**（`src/app/wic.h`，这套 MinGW 没有 wincodec.h）：虚表顺序就是调用顺序，
+  写错一格等于调到别的方法。`IWICBitmapSource::CopyPixels` 是 **4 个**参数（`prc, cbStride, cbBufferSize,
+  pbBuffer`）——少写一个不会当场报错，而是回一个垃圾错误码或崩在 windowscodecs.dll 里。翻转旋转器
+  **先翻转、后旋转**：EXIF 朝向 5 / 7 对应 `Rotate90 | FlipVertical` / `Rotate270 | FlipVertical`
+  （`tests/image_file_runner.cpp` 实证；凭印象写的 FlipHorizontal 版把 5 和 7 弄反了）。旋转值是数值不是
+  位标志（270° = 3 = 90|180），判"侧躺"要取低两位。新增 WIC 方法前对照 mingw-w64 的 wincodec.h 原文
+  （参考件在 `tests/_scratch/_dl/wic/`，只读、不编译）。
+- BMP 永远按不透明显示（GDI 的 LoadImage 从不看它的 alpha 字节，连 BITMAPV4HEADER 的 alpha 掩码也一样），
+  其余格式的透明像素落在白底上；判这条规则必须用带 alpha 掩码的 V4 测试图——普通 BI_RGB 的 alpha 字节
+  WIC 本来就不理，拿它测等于没测。
+- 测试图片全部由 `tests/pictures.py` 现做（BMP / PNG 写出器 + 极简 baseline JPEG 写出器，不引编码库）。
+  JPEG 的哈夫曼表**不得把全 1 的码分配出去**（libjpeg 会拒），表不完备反而合法；EXIF 朝向的期望值由
+  `pictures.shown()` 按标签定义直接转写，与读取器自己的映射表无关。
