@@ -14,6 +14,8 @@ Resource ids of the original per-EXE namespaces collide, so each module gets a 1
 Output (all regenerated on every build, none of it tracked in git):
     src/res/assets/<module>/bmp<id>.bmp, icon.ico      verbatim original resources
     src/res/assets/<module>/years.bmp                  calendars only: the year plaques, 2000..2099
+    src/res/assets/calendar<n>/bmp301.bmp, bmp303.bmp  calendars only: plate and plaque sheet with the
+                                                      words in Chinese (id + 200; tools/localize_calendar.py)
     src/res/assets/wave/<name>.wav
     src/res/yukikaze_assets_gen.rc                     src/res/resource_ids.h
 
@@ -25,6 +27,10 @@ import sys
 from pathlib import Path
 
 import pefile
+
+# run as a script with -I, this folder is not on sys.path by itself (it holds our tools only)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import localize_calendar
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "extracted" / "YUKIKAZE"
@@ -238,6 +244,9 @@ def main():
             rc_lines.append('%d BITMAP "assets/%s/years.bmp"' % (base + 150, key))
             id_lines.append("#define IDR_%s_BMP150 %d" % (key.upper(), base + 150))     # the year plaques, 2000..2099
             extra = "  + year strip"
+            # the words on the plate and the plaques in Chinese, for the Simplified Chinese UI
+            localize_calendar.export(key, dibs, base, ASSETS / key, dib_to_bmp, rc_lines, id_lines)
+            extra += " + Chinese"
         print("%-12s %4d %5d%s" % (key, nb, ni, extra))
 
     wave_dir = ASSETS / "wave"
