@@ -36,6 +36,9 @@ public:
     void Close();
     void TrayAttach(i18n::StrId tip);
     void TrayRetip(i18n::StrId tip);
+    // What the user is told without a box in the way: a balloon over the tray icon (nothing where
+    // there is none, as in a test run), and a line of the log either way.
+    void TrayBalloon(i18n::StrId title, const std::wstring& text, DWORD icon);
 
 protected:
     // ---- customisation points ----
@@ -66,6 +69,9 @@ protected:
     POINT CenterOfScreen(int width, int height) const;       // (the original calendar's default place)
     void SetTimerMs(int id, int ms) { SetTimer(hwnd_, static_cast<UINT_PTR>(id), static_cast<UINT>(ms), NULL); }
     void KillTimerId(int id) { KillTimer(hwnd_, static_cast<UINT_PTR>(id)); }
+    // An accessory whose window is not on the screen until something puts it there (the mail checker's
+    // plane): the window stays hidden once it is made.
+    void StartHidden() { hidden_start_ = true; }
 
 private:
     static LRESULT CALLBACK WndProcThunk(HWND, UINT, WPARAM, LPARAM);
@@ -84,6 +90,7 @@ private:
     bool in_size_move_;
     bool user_moved_;
     bool tray_version_4_;
+    bool hidden_start_;
 };
 
 }  // namespace app

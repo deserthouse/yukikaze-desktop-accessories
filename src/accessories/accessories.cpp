@@ -3,6 +3,7 @@
 #include "calendar.h"
 #include "calculator.h"
 #include "digital.h"
+#include "mailcheck.h"
 #include "mascot.h"
 #include "photostand.h"
 
@@ -31,6 +32,7 @@ app::SpriteWindow* calculator2() { return new Calculator(2); }
 app::SpriteWindow* photostand1() { return new PhotoStand(1); }
 app::SpriteWindow* photostand2() { return new PhotoStand(2); }
 app::SpriteWindow* mascot() { return new Mascot; }
+app::SpriteWindow* mailcheck() { return new MailCheck; }
 
 const Entry kEntries[] = {
     { L"analog0", analog0, i18n::S_title_analog },
@@ -48,6 +50,7 @@ const Entry kEntries[] = {
     { L"photostand1", photostand1, i18n::S_title_photostand },
     { L"photostand2", photostand2, i18n::S_title_photostand },
     { L"mascot", mascot, i18n::S_title_mascot },
+    { L"mailcheck", mailcheck, i18n::S_title_mailcheck },
 };
 
 const Entry* find(const std::wstring& name) {

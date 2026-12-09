@@ -41,7 +41,7 @@ void LogMenuItems(HMENU menu, const wchar_t* path) {
 
 SpriteWindow::SpriteWindow()
     : hwnd_(NULL), logical_w_(0), logical_h_(0), topmost_(false), in_size_move_(false), user_moved_(false),
-      tray_version_4_(false) {
+      tray_version_4_(false), hidden_start_(false) {
 }
 
 SpriteWindow::~SpriteWindow() {
@@ -80,7 +80,8 @@ int SpriteWindow::Run(const wchar_t* class_name, i18n::StrId title) {
     OnCreated();
     app::Log(L"after OnCreated: logical %dx%d, buffer %dx%d, scale %d/%d", logical_w_, logical_h_, buf_.width(), buf_.height(),
              app::scale().num, app::scale().den);
-    Show(SW_SHOWNOACTIVATE);
+    if (!hidden_start_)
+        Show(SW_SHOWNOACTIVATE);
     if (app::opt().quit_after_ms > 0)
         SetTimer(hwnd_, kQuitTimer, static_cast<UINT>(app::opt().quit_after_ms), NULL);
     if (app::opt().show == L"menu") {
@@ -291,6 +292,16 @@ void SpriteWindow::TrayAttach(i18n::StrId tip) {
 
 void SpriteWindow::TrayRetip(i18n::StrId tip) {
     tray_.set_tip(i18n::Tr(tip));
+}
+
+void SpriteWindow::TrayBalloon(i18n::StrId title, const std::wstring& text, DWORD icon) {
+    tray_.balloon(i18n::Tr(title), text.c_str(), icon);
+    // (one line of the log for one balloon: a line break in the text is written as \n)
+    std::wstring said = text;
+    for (size_t at = said.find(L'\n'); at != std::wstring::npos; at = said.find(L'\n'))
+        said.replace(at, 1, L"\\n");
+    app::Log(L"balloon: icon=%lu title=\"%s\" text=\"%s\"", static_cast<unsigned long>(icon), i18n::Tr(title),
+             said.c_str());
 }
 
 void SpriteWindow::OnTrayEvent(UINT event, int x, int y) {

@@ -16,6 +16,9 @@ public:
     bool version4() const { return v4_; }
     void set_tip(const wchar_t* tip);
     void set_icon(HICON icon);
+    // A balloon above the icon: `text` up to 255 characters and `title` up to 63, longer ones cut;
+    // `icon` one of NIIF_INFO / NIIF_WARNING / NIIF_ERROR.  Nothing where there is no icon.
+    void balloon(const wchar_t* title, const wchar_t* text, DWORD icon);
 
 private:
     NOTIFYICONDATAW nid_;

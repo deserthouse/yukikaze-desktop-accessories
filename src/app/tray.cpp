@@ -62,4 +62,17 @@ void Tray::set_icon(HICON icon) {
     Shell_NotifyIconW(NIM_MODIFY, &tmp);
 }
 
+void Tray::balloon(const wchar_t* title, const wchar_t* text, DWORD icon) {
+    if (!added_)
+        return;
+    NOTIFYICONDATAW tmp = nid_;
+    tmp.uFlags = NIF_INFO;
+    wcsncpy(tmp.szInfo, text, 255);             // the fields' sizes, less the terminator
+    tmp.szInfo[255] = 0;
+    wcsncpy(tmp.szInfoTitle, title, 63);
+    tmp.szInfoTitle[63] = 0;
+    tmp.dwInfoFlags = icon;
+    Shell_NotifyIconW(NIM_MODIFY, &tmp);
+}
+
 }  // namespace app

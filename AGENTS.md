@@ -48,6 +48,7 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py calc_exact calc_shots   # 计算器：像素对拍 + 与原版一致的序列（需原件 + unicorn）/ 三语截图
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py photo_exact photo_shots   # 相架：像素对拍（需原件 + unicorn）/ 三语截图
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py mascot_exact mascot_shots   # 吉祥物：48 帧与命中区域对拍、12 条录制飞行逐 tick 对拍（含 1.5 倍）/ 截图
+.venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py mail_exact mail_flow mail_shots   # 邮件检查器：34 帧与命中区域对拍、27 条录制飞行逐 tick 对拍（含 1.5 倍）/ 实时流程与设置对话框（假服务器）/ 截图
 .venv/Scripts/python.exe -I -X utf8 tools/emu.py <变体> <时> <分> <秒>    # 原版 ANALOG WM_PAINT 的指针多边形
 .venv/Scripts/python.exe -I -X utf8 tools/test.py mail.protocols mail.wire mail.public   # 邮件检查器：会话对拍 / 假服务器上的套接字与 TLS / 公开服务器只读取问候
 ```
@@ -175,7 +176,36 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 - `tests/mail_server.py` 是假邮件服务器（9 个端口：明文 / STARTTLS 被拒 / TLS 1.3 / TLS 1.2 / 回显 / 索要与强要客户端
   证书），证书用 PATH 上的 openssl 现做，只听 127.0.0.1。**不发 close_notify 的半关闭会让 OpenSSL 服务器回 fatal
   `decode_error`**：断言"orderly 结束"前先 `tls.Shutdown()`。`mail.public` 只读取公开服务器的问候、从不登录；
-  网络到不了就 SKIP（本网络到不了 imap.gmail.com 的 143 / 993，POP3 是通的）。
+  网络到不了就 SKIP（本网络 2026-12-09 白天到不了 imap.gmail.com 的 143 / 993，当晚 993 通了、143 仍超时；POP3 一直是通的）。
 - **记住的常量与函数名不可信**：`ISC_RET_STREAM` = 0x8000、`SP_PROT_TLS1_3_CLIENT` = 0x2000、`ApplyControlToken`
   无 W 版——都错过。往 `sspi_ext.h` 加东西一律对照 `tests/_scratch/_dl/` 里的头文件原文并注明出处；链接器报
   "未定义"时先 `nm` 看导入库、`objdump -p` 看 DLL 的导出表，再决定补声明还是运行时解析。
+- 邮件检查器的窗口（`src/accessories/mailcheck*`）：
+  - 17 帧用 `gdi::load_bitmap(..., CLR_DEFAULT, true)`（保留斑点）：34 帧里有 25 个孤立斑点，原版的窗口区域就是
+    "非色键像素"（`mailcheck_frames.txt` 的 `R` 行），默认的去斑点模式会把它们吃掉；贴近色键的像素一个也没有，
+    保留模式没有副作用。参考帧 = 导出位图去掉色键，不做别的处理。
+  - 主窗口平时隐藏（`StartHidden()`），发现邮件才显示；`--show frame=<机体>:<槽位>` 是唯一让它在静止时可见的方式。
+    窗口隐藏时 `App.wait_windows` 等不到它，`MailRun` 等的是日志里第一行 `mailcheck: `。
+  - `--show script=<mailcheck_flights.txt>`：向量里 `F` 行在 `A` 行之前，程序先记 `found` 再记 `frames`——比较前
+    把每一对 `F, A` 对调。此外的每条向量行对应一条日志记录。
+  - 程序日志每行第一个 token 带着值（`tick=0 x=…`、`case=sylph_1080p …`、`airframe=0`）：按 token 的键分类，
+    别按"第一个词"。气泡文字里的换行程序写成 `\n`（`TrayBalloon`），读回时还原；读正在写的日志，末行没有
+    换行符就先丢掉。
+  - 测试运行（`--quit-after`）里 40 ms 定时器的每个 tick 也记一行（`mail_flow` 拿它与本机屏幕的录制逐 tick 比），
+    且永不放声音（私有桌面隔不住声音）。本机 2560×1440 对应向量里的 `sylph_2560x1440`；换一块向量里没有的
+    屏幕，`mail_flow` 会明说"没法逐 tick 比"，不是悄悄通过。
+  - 驾驭别的进程里的对话框（`MailRun` 的方法）：读编辑框要 `WM_GETTEXT`（`GetWindowText` 回空串或旧值），写要
+    逐字符 `WM_CHAR`（`SetDlgItemTextW` 改不了程序眼里的文字）；密码框连 `WM_GETTEXT` 也读不到（系统不给别的
+    进程），只能用 `WM_GETTEXTLENGTH` 比长度；`BM_CLICK` 发过去没反应——复选框先 `BM_SETCHECK` 再投
+    `WM_COMMAND(BN_CLICKED)`，按钮直接投；"失去焦点"给控件发 `WM_KILLFOCUS`。
+  - 一个测试运行只有 20 秒（`App` 硬加 `--quit-after 20000`）：长的流程拆成几个运行（设置对话框拆成了五个）。
+    读 INI 用 `ini_values()`（共享打开 + 重试）：`WritePrivateProfile` 写的时候不许读。
+  - 截图台自己的假服务器在 `shoot.py` 里（`CountServer` 明文 POP3 / IMAP、计数可改、可拒密码、可断线；
+    `SilentServer` 只听不答）。命令行按空格切之前先去掉 CRLF，否则不带参数的 `STAT` / `QUIT` 认不出来。
+  - 对话框只提供 TLS，产品只信系统证书存储（测试自己的 CA 永不被信任——这是 `mail_flow` 的阳性对照），所以
+    "接続テスト"的成功路径在截图台里到不了；`mail_flow` 验的是证书被拒（−10）与 STARTTLS 被拒（−9）。
+  - 间隔的校验：点 OK 不会让输入框失焦，`Gather()` 必须自己查一次，否则用户看着"0"、存进去的是上一个合法值。
+    逐字符输入时中间值合法就被记住（输"61"记住的是 6），与原版逐次 EN_CHANGE 一致；"恢复成之前的值"要用
+    前缀都不合法的输入（`0`、`00`、空）来验。
+  - 截图台往凭据库写的东西只用测试自己的名字（回环地址或向量里的示例域名 + 测试账号），`finally` 里删；
+    跑完 `cmdkey /list | grep -i -c yukikaze` 应为 0。

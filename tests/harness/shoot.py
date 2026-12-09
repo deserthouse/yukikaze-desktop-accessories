@@ -16,9 +16,11 @@ import ctypes
 import datetime
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import zlib
 from ctypes import wintypes as wt
@@ -3033,6 +3035,1326 @@ def case_mascot_shots(_):
                 print("MISMATCH mascot menu (%s, airframe %d, behaviour %d): got %s" % (lang, type_, action, items))
                 bad += 1
     return bad
+
+
+# ------------------------------------------------------------------ mail checker
+MAIL_FRAME_FILE = ROOT / "tests" / "golden" / "mailcheck_frames.txt"
+MAIL_FLIGHT_FILE = ROOT / "tests" / "golden" / "mailcheck_flights.txt"
+MAIL_DIALOG_FILE = ROOT / "tests" / "golden" / "mailcheck_dialog.txt"
+SM_CXSCREEN, SM_CYSCREEN = 0, 1                      # the primary screen, which the fly-by crosses
+WM_TIMER, WM_KILLFOCUS, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, CBN_SELCHANGE, CB_SETCURSEL, CB_GETCURSEL = (
+    0x0113, 0x0008, 0x00F0, 0x00F1, 0, 1, 0x014E, 0x0147)
+MAIL_TICK_FIELDS = ("x", "y", "count", "state", "frame", "speed", "angle", "shape")
+MAIL_CTL = {"host": 1000, "account": 1001, "password": 1002, "interval": 1003, "sound": 1005, "protocol": 1007,
+            "port": 1008, "port_default": 1009, "security": 1010, "test": 1011, "status": 1012, "always": 1013,
+            "hint": 1014}                            # the settings dialog's control ids (mailcheck_settings.cpp)
+MAIL_TEXTS = {                    # the tray menu, top to bottom and submenus included
+    "ja": ["機体選択", "スーパーシルフ", "メイヴ", "環境設定", "2003 年版の設定を取り込む...", "終了"],   # the original's, less its dummy entry
+    "zh": ["机体选择", "超级西尔芙", "梅芙", "环境设置", "导入 2003 版的设置...", "退出"],
+    "en": ["Airframe", "Super Sylph", "Mave", "Settings", "Import settings from the 2003 version...", "Exit"],
+}
+_mail_held = {}
+
+
+def mail_value(text):
+    """A field of one of the checker's log lines: a number, "x,y" as a pair, or a word as itself."""
+    if "," in text:
+        return tuple(int(v) for v in text.split(","))
+    return int(text) if text.lstrip("-").isdigit() else text
+
+
+def mail_records(path):
+    """What the mail checker logged, in order - one record a line of its own ("mailcheck: ..."), and its
+    balloons: ("case", name, (w, h), airframe) | ("frames", [resource id, ...]) | ("found", {field}, None) |
+    ("again",) | ("command", id, airframe) | ("tick", {field: int}, (left, top, right, bottom)) |
+    ("end", x) | ("check", result, connection, detail) | ("balloon", icon, title, text) | ("other", kind, text).
+    A "found" record's fields: region (-1 = the window was not cut anew), at, thread ("new" / "run"),
+    sound (-1 = none), count."""
+    out = []
+    if path.exists():
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        if text and not text.endswith("\n"):         # a line still being written
+            text = text[:text.rfind("\n")]
+        for line in text.splitlines():
+            at = line.find("mailcheck: ")
+            if at >= 0:
+                body = line[at + 11:]
+                tokens = body.split()
+                head = tokens[0].split("=")[0]        # "tick=0 x=...": the first token names the line
+                if head in ("tick", "found", "frames", "command", "case"):
+                    fields = dict((p.split("=", 1)[0], mail_value(p.split("=", 1)[1]))
+                                  for p in tokens if len(p.split("=", 1)) == 2)
+                    if head == "tick":
+                        rect = fields.pop("win")
+                        out.append(("tick", fields, rect))
+                    elif head == "found":
+                        out.append(("found", fields, None))
+                    elif head == "frames":
+                        out.append(("frames", [fields["frames"]] + [int(v) for v in tokens[1:]]))
+                    elif head == "command":
+                        out.append(("command", fields["command"], fields["airframe"]))
+                    else:
+                        out.append(("case", fields["case"], tuple(int(v) for v in fields["screen"].split("x")),
+                                    fields["airframe"]))
+                elif body.startswith("check result="):
+                    m = re.match(r'check result=(-?\d+) connection="(.*)" detail="(.*)"', body)
+                    out.append(("check", int(m.group(1)), m.group(2), m.group(3)))
+                elif body.startswith("flight end"):
+                    out.append(("end", int(body.split("=")[1])))
+                elif body == "again":
+                    out.append(("again",))
+                else:
+                    out.append(("other", head, body[len(head):].lstrip("=").strip()))
+            elif "settings dialog" in line:
+                out.append(("other", "dialog", line.split("settings dialog", 1)[1].lstrip(": ")))
+            elif "balloon: " in line:
+                m = re.search(r'balloon: icon=(\d+) title="(.*)" text="(.*)"', line)
+                if m:                                # (the program writes a line break of the text as \n)
+                    out.append(("balloon", int(m.group(1)), m.group(2), m.group(3).replace("\\n", "\n")))
+    return out
+
+
+def mail_frame_table():
+    """{(airframe, slot): (bitmap id, [(x0, y0, x1, y1), ...])}: what the original loaded and showed per slot,
+    and the window region it cut for it (F and R lines of mailcheck_frames.txt)."""
+    table = {}
+    for line in MAIL_FRAME_FILE.read_text(encoding="ascii").splitlines():
+        if line.startswith("F "):
+            _f, kind, slot, bmp = line.split()
+            table[(int(kind), int(slot))] = (int(bmp), [])
+        elif line.startswith("R "):
+            _r, kind, slot, rects = line.split(" ", 3)
+            table[(int(kind), int(slot))][1].extend(tuple(int(v) for v in r.split(",")) for r in rects.split())
+    return table
+
+
+def mail_shown(bmp):
+    """What the remake shows of one of the mail checker's frames: the key colour transparent, every other
+    pixel as it is - isolated specks included, which the original showed.
+    -> (w, h, rows of (b, g, r, a), isolated specks kept)."""
+    plate = exported_bmp("mailcheck", bmp)
+    key = plate[0][0]
+    h, w = len(plate), len(plate[0])
+    on = [[c != key for c in row] for row in plate]
+    specks = sum(1 for y in range(h) for x in range(w) if on[y][x] and sum(
+        on[y + dy][x + dx] for dy in (-1, 0, 1) for dx in (-1, 0, 1) if (dx or dy) and 0 <= y + dy < h and 0 <= x + dx < w) <= 1)
+    return w, h, [[(c[2], c[1], c[0], 255) if c != key else (0, 0, 0, 0) for c in row] for row in plate], specks
+
+
+def mail_want(line):
+    """One line of a recorded flight as the app should account for it - the spelling of mail_records(),
+    to compare straight across."""
+    kind, _, rest = line.partition(" ")
+    if kind == "C":
+        name, width, height, airframe = rest.split()
+        return ("case", name, (int(width), int(height)), int(airframe))
+    if kind == "F":
+        return ("frames", [8000 + int(v) for v in rest.split()])           # IDR_MAILCHECK_BMP<id> = 8000 + id
+    if kind == "A":
+        region, place, thread, sound = rest.split()
+        return ("found", {"region": -1 if region == "-" else int(region), "at": tuple(int(v) for v in place.split(",")),
+                          "thread": thread, "sound": -1 if sound == "-" else int(sound)}, None)
+    if kind == "R":
+        return ("again",)
+    if kind == "K":
+        return ("command", int(rest), 1 if int(rest) == 40004 else 0)
+    if kind == "E":
+        return ("end",)
+    values = rest.split("=", 1)[1].split()              # x y count state frame speed angle shape place
+    return ("tick", dict(zip(MAIL_TICK_FIELDS, (int(v) for v in values[:8]))), tuple(int(v) for v in values[8].split(",")))
+
+
+def ini_values(path, section):
+    """{key: text} of one section of a UTF-16 INI file, as the app wrote it.  The app writes it through
+    WritePrivateProfile, which keeps the file to itself for a moment: where a read is refused, another
+    follows."""
+    deadline = time.time() + 3
+    while True:
+        try:
+            data = read_shared(path)
+            break
+        except OSError:
+            if time.time() >= deadline:
+                raise
+            time.sleep(0.03)
+    text = data.decode("utf-16") if data else ""
+    m = re.search(r"\[%s\]([^\[]*)" % re.escape(section), text)
+    out = {}
+    for line in (m.group(1) if m else "").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            out[key.strip().lower()] = value
+    return out
+
+
+class _CREDENTIAL(ctypes.Structure):
+    _fields_ = [("Flags", wt.DWORD), ("Type", wt.DWORD), ("TargetName", wt.LPWSTR), ("Comment", wt.LPWSTR),
+                ("LastWritten", wt.FILETIME), ("CredentialBlobSize", wt.DWORD), ("CredentialBlob", ctypes.c_void_p),
+                ("Persist", wt.DWORD), ("AttributeCount", wt.DWORD), ("Attributes", ctypes.c_void_p),
+                ("TargetAlias", wt.LPWSTR), ("UserName", wt.LPWSTR)]
+
+
+advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+advapi32.CredWriteW.argtypes = [ctypes.POINTER(_CREDENTIAL), wt.DWORD]
+advapi32.CredWriteW.restype = wt.BOOL
+advapi32.CredReadW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+advapi32.CredReadW.restype = wt.BOOL
+advapi32.CredDeleteW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD]
+advapi32.CredDeleteW.restype = wt.BOOL
+advapi32.CredFree.argtypes = [ctypes.c_void_p]
+
+
+def mail_target(server, port, user):
+    """The name the checker keeps an account's password under (src/app/credstore.cpp)."""
+    return "YukikazeDesktop/mailcheck/%s:%d/%s" % (server, port, user)
+
+
+def mail_port(ini):
+    """The port a check goes to for [mailcheck] settings `ini` (0 or none = the protocol's own, for its way
+    of connecting: 110 / 995 for POP3, 143 / 993 for IMAP, STARTTLS on the plain port)."""
+    port = int(ini.get("port") or 0)
+    if port:
+        return port
+    return {(0, 0): 110, (0, 1): 110, (0, 2): 995, (1, 0): 143, (1, 1): 143, (1, 2): 993}[
+        (int(ini.get("protocol", 0)), int(ini.get("security", 2)))]
+
+
+def keep_password(target, user, secret):
+    """Keeps a password as the checker does: one generic credential, for this machine."""
+    blob = secret.encode("utf-16-le")
+    cred = _CREDENTIAL()
+    cred.Type, cred.TargetName, cred.Persist, cred.UserName = 1, target, 2, user
+    cred.CredentialBlobSize = len(blob)
+    cred.CredentialBlob = ctypes.cast(ctypes.create_string_buffer(blob, len(blob)), ctypes.c_void_p) if blob else None
+    return advapi32.CredWriteW(ctypes.byref(cred), 0) != 0
+
+
+def kept_password(target):
+    """The password kept under `target`, or None where none is."""
+    cred = ctypes.c_void_p()
+    if not advapi32.CredReadW(target, 1, 0, ctypes.byref(cred)):
+        return None
+    try:
+        c = ctypes.cast(cred, ctypes.POINTER(_CREDENTIAL)).contents
+        return ctypes.string_at(c.CredentialBlob, c.CredentialBlobSize).decode("utf-16-le") if c.CredentialBlobSize else ""
+    finally:
+        advapi32.CredFree(cred)
+
+
+def forget_password(target):
+    return advapi32.CredDeleteW(target, 1, 0) != 0
+
+
+class CountServer:
+    """A mail server of the harness's own on 127.0.0.1, in the clear: POP3, or IMAP where `kind` says
+    "imap", answering what `count` says at the time - or, where `mode` is "refuse", refusing the password,
+    and where it is "gone", closing without a word after the account was named.  `sessions`: the
+    connections it had."""
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        self.kind, self.count, self.mode, self.sessions, self.lock = "pop3", 0, "", 0, threading.Lock()
+        self.heard = []                                # every line a client sent, in order
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.talk, args=(conn,), daemon=True).start()
+
+    def talk(self, conn):
+        with self.lock:
+            self.sessions += 1
+        conn.settimeout(15)
+        file = conn.makefile("rb")
+        imap = self.kind == "imap"
+        try:
+            conn.sendall(b"* OK harness ready\r\n" if imap else b"+OK harness ready\r\n")
+            while True:
+                line = file.readline()
+                if not line:                            # the client went away
+                    break
+                line = line.rstrip(b"\r\n")
+                with self.lock:
+                    self.heard.append(line)
+                word = line.split(b" ")
+                tag, command = (word[0], word[1].upper()) if imap and len(word) > 1 else (b"", word[0].upper())
+                if command == b"STARTTLS":              # the clear server has no TLS to start
+                    conn.sendall((tag + b" NO not here" if tag else b"-ERR not here") + b"\r\n")
+                elif command in (b"USER", b"LOGIN"):
+                    if tag:
+                        conn.sendall(tag + (b" NO [AUTHENTICATIONFAILED] not you" if self.mode == "refuse"
+                                            else b" OK logged in") + b"\r\n")
+                    else:
+                        conn.sendall(b"+OK\r\n")
+                    if self.mode == "gone" and tag:     # IMAP is gone after its LOGIN; POP3 after its password
+                        break
+                elif command == b"PASS":
+                    if self.mode == "refuse":
+                        conn.sendall(b"-ERR [AUTH] not you\r\n")
+                    elif self.mode == "gone":
+                        break
+                    else:
+                        conn.sendall(b"+OK logged in\r\n")
+                elif command in (b"STAT", b"STATUS"):
+                    if tag:
+                        conn.sendall(b"* STATUS INBOX (UNSEEN %d)\r\n" % self.count + tag + b" OK done\r\n")
+                    else:
+                        conn.sendall(b"+OK %d 100\r\n" % self.count)
+                elif command in (b"QUIT", b"LOGOUT"):
+                    conn.sendall(tag + b" OK bye\r\n")
+                    break
+                else:
+                    conn.sendall(tag + b" BAD\r\n")
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def close(self):
+        self.sock.close()
+
+
+class SilentServer:
+    """A port of the harness's own that listens and never says a word: a check that reaches it waits."""
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        self.held = []
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            self.held.append(conn)                     # held open, and never answered
+
+    def close(self):
+        for conn in self.held:
+            conn.close()
+        self.sock.close()
+
+
+class MailRun:
+    """One mail checker on its private desktop, started as `show` has it (None: as a user runs it), its
+    [mailcheck] settings as `ini` says.  The window is hidden at rest: what is waited for is the first
+    line of the checker's own in the log.  With the block over the process is ended and its scratch
+    folder with it."""
+
+    def __init__(self, show=None, scale="1", lang="ja", ini=None, dump=False, extra=()):
+        self.folder = OUT / "mailcheck" / ("session_%d" % (time.time_ns() & 0x7FFFFFFF))
+        (self.folder / "settings").mkdir(parents=True, exist_ok=True)
+        self.ini = self.folder / "settings" / "yukikaze.ini"
+        for key, value in (ini or {}).items():
+            assert kernel32.WritePrivateProfileStringW("mailcheck", key, str(value), str(self.ini))
+        self.log = self.folder / "settings" / "log-mailcheck.txt"
+        self.dump = self.folder / "frame.ykd"
+        args = ["--accessory", "mailcheck", "--scale", str(scale), "--settings-dir", "settings", "--lang", lang]
+        args += ["--show", show] if show else []
+        args += ["--dump", str(self.dump)] if dump else []
+        self.app = App(args + list(extra), cwd=self.folder)
+        self.lang = lang
+        self.texts = strings(lang)
+        try:
+            self.hwnd = None
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                if self.log.exists() and self.records():
+                    break
+                if self.app.proc.poll() is not None:
+                    raise RuntimeError("the mail checker exited early with code %d" % self.app.proc.returncode)
+                time.sleep(0.03)
+            else:
+                raise RuntimeError("the mail checker said nothing")
+            self.hwnd = self.window("Yukikaze.mailcheck")
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        self.app.close()
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    def records(self):
+        return mail_records(self.log)
+
+    def wait_log(self, want, timeout=10.0):
+        """Waits for a record `want(record)` is true of, among those logged since the run began; -> them all.
+        Each record is handed to `want` once only: a second call waits for a record after the last."""
+        if not hasattr(self, "_seen"):
+            self._seen = 0
+        deadline = time.time() + timeout
+        while True:
+            records = self.records()
+            for rec in records[self._seen:]:
+                self._seen += 1
+                if want(rec):
+                    return records
+            if self.app.proc.poll() is not None:
+                raise RuntimeError("the mail checker exited (code %d) before it said what was waited for"
+                                   % self.app.proc.returncode)
+            if time.time() >= deadline:
+                raise RuntimeError("the mail checker never said what was waited for; its last lines: %s"
+                                   % [r for r in records if r[0] != "tick"][-4:])
+            time.sleep(0.03)
+
+    def command(self, menu_id):
+        """Posts the checker the WM_COMMAND of one of its tray menu items (the menu itself needs a
+        foreground window, which a private desktop has none of)."""
+        user32.PostMessageW(self.hwnd, WM_COMMAND, menu_id, 0)
+
+    def check(self):
+        """Posts the checker its check timer's message: a check goes out as the interval's would."""
+        user32.PostMessageW(self.hwnd, WM_TIMER, 2, 0)
+
+    def finish(self, timeout=10.0):
+        """Waits for the checker to end on its own (the menu's EXIT); -> its exit code, or None."""
+        try:
+            self.app.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
+        return self.app.proc.returncode
+
+    def rect(self):
+        rc = RECT()
+        user32.GetWindowRect(self.hwnd, ctypes.byref(rc))
+        return rc.left, rc.top, rc.right, rc.bottom
+
+    def shown(self):
+        return bool(user32.IsWindowVisible(self.hwnd))
+
+    # ---- its settings dialog (the harness's modeless copy), driven by posted and sent messages
+    def window(self, cls):
+        for hwnd in windows_of(self.app.desk, self.app.proc.pid, False):
+            if describe(hwnd)[0] == cls:
+                return hwnd
+        return None
+
+    def dialogs(self):
+        return [h for h in windows_of(self.app.desk, self.app.proc.pid) if describe(h)[0] == "#32770"]
+
+    def dialog(self, title=None, timeout=8.0):
+        """Waits for one of the app's dialog boxes, by its title when given; -> its window."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for hwnd in self.dialogs():
+                if title is None or describe(hwnd)[1] == title:
+                    return hwnd
+            time.sleep(0.03)
+        raise RuntimeError("no dialog%s appeared" % ("" if title is None else " titled %r" % title))
+
+    def no_dialog(self, timeout=5.0):
+        """Waits until the app has no dialog box left; -> whether it has none."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not self.dialogs():
+                return True
+            time.sleep(0.03)
+        return False
+
+    def dialog_text(self, hwnd):
+        """What a dialog box says: its static controls' texts."""
+        out = []
+        user32.EnumChildWindows(hwnd, WNDENUMPROC(lambda h, _: (out.append(describe(h)) or True)), 0)
+        return " ".join(title for cls, title, _size in out if cls == "Static" and title)
+
+    def send(self, ctl, msg, wparam=0, lparam=0):
+        """A message sent to a window of the app's and answered by it.  (GetWindowText and SetDlgItemText
+        do not reach an edit of another process as its own text: WM_GETTEXT and typing do.)"""
+        result = ctypes.c_size_t()
+        user32.SendMessageTimeoutW(ctl, msg, wparam, lparam, 2, 3000, ctypes.byref(result))
+        return result.value
+
+    def control(self, dlg, name):
+        return user32.GetDlgItem(dlg, MAIL_CTL[name])
+
+    def get(self, dlg, name):
+        """What a control shows: an edit's own text, as the app reads it."""
+        buf = ctypes.create_unicode_buffer(520)
+        self.send(self.control(dlg, name), WM_GETTEXT, 520, ctypes.addressof(buf))
+        return buf.value
+
+    def put(self, dlg, name, text):
+        """Types `text` into an edit as the keyboard would: select all, then character by character
+        (nothing = the Backspace key over the selection); waits until the edit shows it.  (A password
+        edit's text is not had from another process - the system keeps it - so there only its length is.)"""
+        ctl = self.control(dlg, name)
+        text = "" if text is None else str(text)
+        hidden = user32.GetWindowLongW(ctl, -16) & 0x0020            # ES_PASSWORD
+        self.send(ctl, EM_SETSEL, 0, -1)
+        for ch in (text or "\b"):
+            user32.PostMessageW(ctl, WM_CHAR, ord(ch), 1)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if self.send(ctl, WM_GETTEXTLENGTH) == len(text) and (hidden or self.get(dlg, name) == text):
+                return
+            time.sleep(0.03)
+        raise RuntimeError("the %s edit shows %r, not %r" % (name, self.get(dlg, name), text))
+
+    def leave(self, dlg, name):
+        """The control as it loses the focus - which has it tell its dialog EN_KILLFOCUS."""
+        self.send(self.control(dlg, name), WM_KILLFOCUS, 0, 0)
+        time.sleep(0.1)
+
+    def notify(self, dlg, name, code):
+        """The WM_COMMAND the control `name` sends its dialog with the notification `code`."""
+        user32.PostMessageW(dlg, WM_COMMAND, (code << 16) | MAIL_CTL[name], self.control(dlg, name))
+
+    def select(self, dlg, name, index):
+        ctl = self.control(dlg, name)
+        result = ctypes.c_size_t()
+        user32.SendMessageTimeoutW(ctl, CB_SETCURSEL, index, 0, 2, 3000, ctypes.byref(result))
+        self.notify(dlg, name, CBN_SELCHANGE)
+        time.sleep(0.1)
+
+    def selected(self, dlg, name):
+        result = ctypes.c_size_t()
+        user32.SendMessageTimeoutW(self.control(dlg, name), CB_GETCURSEL, 0, 0, 2, 3000, ctypes.byref(result))
+        return result.value
+
+    def click(self, dlg, name):
+        """Clicks a button or a check box of the dialog: a check box is toggled first, as the click would
+        have it, and the dialog is told (BN_CLICKED).  (BM_CLICK, sent from another process, did nothing
+        here.)"""
+        ctl = self.control(dlg, name)
+        if user32.GetWindowLongW(ctl, -16) & 0xF in (2, 3):            # BS_CHECKBOX / BS_AUTOCHECKBOX
+            self.send(ctl, BM_SETCHECK, 0 if self.send(ctl, BM_GETCHECK) else 1)
+        user32.PostMessageW(dlg, WM_COMMAND, MAIL_CTL[name], ctl)
+        time.sleep(0.1)
+
+    def checked(self, dlg, name):
+        return user32.IsDlgButtonChecked(dlg, MAIL_CTL[name]) == 1
+
+    def enabled(self, dlg, name):
+        return bool(user32.IsWindowEnabled(self.control(dlg, name)))
+
+    def visible(self, dlg, name):
+        return bool(user32.IsWindowVisible(self.control(dlg, name)))
+
+    def ok(self, dlg):
+        user32.PostMessageW(dlg, WM_COMMAND, 1, 0)    # IDOK
+
+    def cancel(self, dlg):
+        user32.PostMessageW(dlg, WM_COMMAND, 2, 0)    # IDCANCEL
+
+    def gone(self, dlg, timeout=5.0):
+        """Waits until the window is destroyed; -> whether it is."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not user32.IsWindow(dlg):
+                return True
+            time.sleep(0.03)
+        return False
+
+    def answer(self, title, ctl_id=1):
+        """One of the app's message dialogs (a modal box the modeless dialog raised), already up: what it
+        says; ends it with the button `ctl_id` and waits until it has gone."""
+        hwnd = self.dialog(title)
+        said = self.dialog_text(hwnd)
+        user32.PostMessageW(hwnd, WM_COMMAND, ctl_id, 0)
+        if not self.gone(hwnd):
+            raise RuntimeError("the dialog titled %r did not go" % title)
+        return said
+
+
+def mail_hold(airframe, slot, scale="1"):
+    """The app showing one frame at rest ("--show frame=<airframe>:<slot>"): -> (frame, which of its pixels
+    take clicks, the window's extended style).  Asked for once per frame."""
+    if (airframe, slot, scale) not in _mail_held:
+        with MailRun(show="frame=%d:%d" % (airframe, slot), scale=scale, dump=True) as run:
+            time.sleep(0.15)
+            frame = wait_dump(run.dump)
+            hits = mascot_hit_test(run.hwnd, run.rect(), frame.w, frame.h)
+            style = user32.GetWindowLongW(run.hwnd, GWL_EXSTYLE)
+        _mail_held[(airframe, slot, scale)] = (frame, hits, style)
+    return _mail_held[(airframe, slot, scale)]
+
+
+def mail_flown(scale="1"):
+    """The 27 recorded flights flown by the app ("--show script=<file>"), as it logged them: mail_records()
+    of the run.  Asked for once per scale."""
+    key = "flight_%s" % scale
+    if key not in _mail_held:
+        with MailRun(show="script=" + str(MAIL_FLIGHT_FILE), scale=scale) as run:
+            _mail_held[key] = run.wait_log(lambda r: r == ("other", "script", "done: %d lines" % len(
+                [l for l in MAIL_FLIGHT_FILE.read_text(encoding="ascii").splitlines() if l[:1] in "CFATRKE"])),
+                timeout=120)
+    return _mail_held[key]
+
+
+def mail_plane(bmp):
+    """One of the mail checker's frames as a surface with its key colour transparent."""
+    w, h, rows, _specks = mail_shown(bmp)
+    surf = Surface(w, h, 0)
+    surf.load(bytes(bytearray(part for row in rows for c in row for part in c)))
+    return surf
+
+
+def mail_trail(records, case, screen, every=4):
+    """A picture of one recorded flight as the app flew it: the plane's frame where the app put its window
+    at every `every`-th tick, over a canvas the size of the flight's screen."""
+    width, height = screen
+    canvas = Surface(width, height, 0x00E8E8E8)
+    planes, count, inside, airframe = {}, 0, False, 0
+    for rec in records:
+        if rec[0] == "case":
+            inside, airframe = rec[1] == case, rec[3]
+        elif rec[0] == "command" and inside:
+            airframe = rec[2]
+        elif rec[0] == "found" and inside:
+            count = 0
+        elif rec[0] == "tick" and inside:
+            f = rec[1]
+            if count % every == 0 and -82 < f["x"] < width:
+                bmp = (104 if airframe == 1 else 123) + f["frame"]
+                if bmp not in planes:
+                    planes[bmp] = mail_plane(bmp)
+                blend(canvas, f["x"], f["y"], 82, 80, planes[bmp])
+            count += 1
+    return canvas
+
+
+@register("mail_exact")
+def case_mail_exact(_):
+    """The mail checker's window against the original MAILCHECK.EXE.
+
+    1. Every frame of both airframes (17 slots each): the app's composed frame against the original's
+       bitmap with its colour key transparent and every other pixel as it is - 25 isolated specks
+       among them, counted here - pixel for pixel; and the shape of its window, which pixels take
+       clicks, against the region the original cut for that frame, likewise.
+    2. The 27 recorded flights: flown by the app ("--show script=<file>"), every decision about mail
+       found, every bitmap loaded and every tick as the original's, and its window exactly where the
+       flight is (at 100 % and at 150 %).
+    3. The frames at 150 % and 200 %: the right size, and no pixel with more colour than alpha.
+    4. What [mailcheck] says is what it starts with; the menu changes the airframe and saves it; an id
+       it does not know does nothing; EXIT closes it with the airframe saved.
+    Returns the number of mismatches (0 = pass)."""
+    bad = frames = specks = 0
+    table = mail_frame_table()
+    # 1. every frame, and the shape of its window
+    for airframe in range(2):
+        for slot in range(17):
+            bmp, rects = table[(airframe, slot)]
+            frame, hits, style = mail_hold(airframe, slot)
+            frames += 1
+            rw, rh, rows, kept = mail_shown(bmp)
+            specks += kept
+            what = "mail checker airframe %d slot %d (BMP %d)" % (airframe, slot, bmp)
+            bad += compare_frame(frame, rw, rh, rows, what)
+            want = [[0] * rw for _ in range(rh)]
+            for x0, y0, x1, y1 in rects:
+                for y in range(y0, y1):
+                    for x in range(x0, x1):
+                        want[y][x] = 1
+            keyed = frame_rows(keyed_frame("mailcheck", bmp))[2]
+            if want != [[1 if c[3] else 0 for c in row] for row in keyed]:
+                print("MISMATCH %s: the original's region is not its non-key pixels" % what)
+                bad += 1
+            shape = [bytes(1 if c[3] else 0 for c in row) for row in rows]
+            if shape != hits:
+                off = sum(1 for y in range(rh) for x in range(rw) if shape[y][x] != hits[y][x])
+                print("MISMATCH %s: %d of %d pixels take clicks other than where the original's window region "
+                      "had them" % (what, off, rw * rh))
+                bad += 1
+            missing = (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE) & ~style
+            if missing:
+                print("MISMATCH %s: window style 0x%08x lacks 0x%08x" % (what, style, missing))
+                bad += 1
+    # 2. the recorded flights (an F line comes before the A line it belongs to; the app accounts for the
+    #    bitmaps right after what it did about the mail, as the original loaded them: in that order here)
+    lines = [l for l in MAIL_FLIGHT_FILE.read_text(encoding="ascii").splitlines() if l[:1] in "CFATRKE"]
+    want = []
+    for n, line in enumerate(lines):
+        if line[0] == "F":
+            continue
+        want.append(mail_want(line))
+        if line[0] == "A" and n > 0 and lines[n - 1][0] == "F":
+            want.append(mail_want(lines[n - 1]))
+    for scale, num, den in (("1", 1, 1), ("1.5", 3, 2)):
+        got = [r for r in mail_flown(scale) if r[0] != "other"]
+        if len(got) != len(want):
+            print("MISMATCH mail checker script (scale %s): %d records for %d lines of the flights" % (scale, len(got), len(want)))
+            bad += 1
+        shown = 0
+        for line, state in zip(want, got):
+            if line[0] == "end":
+                ok = state[0] == "end"               # (where it ended is the model's own account)
+            elif line[0] == "found":
+                ok = state[0] == "found" and all(state[1].get(k) == v for k, v in line[1].items())
+            elif line[0] == "tick":                  # every value of the flight, and its window where the flight is
+                ok = state[0] == "tick" and all(state[1].get(k) == v for k, v in line[1].items())
+                at = (muldiv(line[2][0], num, den), muldiv(line[2][1], num, den))
+                ok = ok and state[2] == at + (at[0] + muldiv(82, num, den), at[1] + muldiv(80, num, den))
+            else:
+                ok = state == line
+            if not ok:
+                bad += 1
+                if shown < 20:
+                    print("MISMATCH mail checker script (scale %s): want %r, the app says %r" % (scale, line, state))
+                    shown += 1
+    # 3. at other scales: the right size, and nothing half-transparent but what the key made so
+    for scale, w, h in (("1.5", 123, 120), ("2", 164, 160)):
+        for airframe, slot in ((0, 0), (0, 9), (1, 13), (1, 16)):
+            frame, _hits, _style = mail_hold(airframe, slot, scale)
+            what = "mail checker airframe %d slot %d at %s" % (airframe, slot, scale)
+            if (frame.w, frame.h) != (w, h):
+                print("MISMATCH %s: %dx%d" % (what, frame.w, frame.h))
+                bad += 1
+            raw = frame.bgra()
+            over = sum(1 for i in range(w * h) if max(raw[i * 4:i * 4 + 3]) > raw[i * 4 + 3])
+            if over:
+                print("MISMATCH %s: %d pixels have more colour than alpha" % (what, over))
+                bad += 1
+    # 4. the settings it starts with, the menu's commands, EXIT
+    for airframe in (0, 1):
+        with MailRun(ini={"airframe": airframe}) as run:
+            run.wait_log(lambda r: r[:2] == ("other", "start") and ("airframe=%d " % airframe) in r[2])
+    with MailRun(ini={"airframe": 1, "server": "127.0.0.1", "account": "yk", "security": "0", "port": "1"}) as run:
+        run.command(40003)                              # the Super Sylph
+        run.wait_log(lambda r: r == ("other", "airframe", "0"))
+        before = len(run.records())
+        run.command(40009)                              # no such entry: nothing happens
+        time.sleep(0.3)
+        if len(run.records()) != before:
+            print("MISMATCH mail checker: an unknown menu id left something in the log: %r" % run.records()[before:])
+            bad += 1
+        run.command(40002)
+        if run.finish() != 0:
+            print("MISMATCH mail checker: EXIT did not close it (exit code %r)" % run.app.proc.returncode)
+            bad += 1
+        if ini_values(run.ini, "mailcheck").get("airframe") != "0":
+            print("MISMATCH mail checker: the airframe was not saved on EXIT: %r" % ini_values(run.ini, "mailcheck"))
+            bad += 1
+    if specks != 25:
+        print("MISMATCH mail checker: %d isolated specks over the 34 frames, not the 25 counted in the bitmaps" % specks)
+        bad += 1
+    print("mail_exact: %d frames checked (%d isolated specks kept), %d flight records, %d mismatch(es)"
+          % (frames, specks, len(want), bad))
+    return bad
+
+
+@register("mail_shots")
+def case_mail_shots(_):
+    """The mail checker as the system shows it.  Every frame of both airframes, magnified x3; four frames at
+    150 % and 200 %, magnified; a flight as it ran live on the private desktop (40 ms ticks, against a server of
+    the harness's own); three recorded flights drawn where the app put the window at every fourth tick; the tray
+    menu in the three languages with the airframe marked; the settings dialog in the three languages, as the
+    system renders it (PrintWindow).  One password is kept under a name of the test's own for the while, and
+    removed again."""
+    bad = 0
+    table = mail_frame_table()
+    names = ("Super Sylph", "Mave")
+    for airframe in range(2):
+        items = []
+        for slot in range(17):
+            frame = mail_hold(airframe, slot)[0]
+            items.append(("slot %d = BMP %d" % (slot, table[(airframe, slot)][0]), zoom(frame, 0, 0, frame.w, frame.h, 3)))
+        sheet(items, OUT / ("mailcheck/frames_%s.png" % ("sylph" if airframe == 0 else "mave")), columns=6, cell=(272, 292),
+              title="%s: the 17 frames of the fly-by as the app composes them, x3" % names[airframe])
+    for scale, factor in (("1.5", 2), ("2", 1)):
+        items = []
+        for airframe, slot in ((0, 0), (0, 3), (0, 16), (1, 6), (1, 13), (1, 16)):
+            frame = mail_hold(airframe, slot, scale)[0]
+            items.append(("%s, slot %d at %s" % (names[airframe], slot, scale), zoom(frame, 0, 0, frame.w, frame.h, factor)))
+        cell = (max(620, max(s.w for _c, s in items) + 12), max(s.h for _c, s in items) + 34)
+        sheet(items, OUT / ("mailcheck/scale_%s.png" % scale.replace(".", "_")), columns=3, cell=cell,
+              title="at %s: what a higher-DPI monitor shows (the window is resampled whole)" % scale)
+    # live: the real timer, a check against a server of the harness's own (in the clear), the app writing
+    # its frame to the dump after every tick; a capture every 120 ms
+    server = CountServer()
+    server.count = 3
+    target = mail_target("127.0.0.1", server.port, "yk")
+    assert keep_password(target, "yk", "pw")
+    try:
+        shots, seen = [], None
+        with MailRun(show="soon", dump=True, ini={"server": "127.0.0.1", "port": server.port, "protocol": "0",
+                                                  "security": "0", "account": "yk", "interval": "30"}) as run:
+            start = time.time()
+            end = start + 2.4
+            while time.time() < end and len(shots) < 8:
+                try:
+                    surf = from_dump(run.dump)
+                except (ValueError, OSError):
+                    surf = None
+                if surf is not None and surf.serial != seen:
+                    seen = surf.serial
+                    rect = run.rect()
+                    shots.append(("%.2fs: window at %d,%d" % (time.time() - start, rect[0], rect[1]),
+                                  zoom(surf, 0, 0, surf.w, surf.h, 2)))
+                time.sleep(0.12)
+    finally:
+        forget_password(target)
+        server.close()
+    if len(shots) < 6:
+        print("MISMATCH mail checker live: only %d ticks captured in 2.4 s" % len(shots))
+        bad += 1
+    sheet(shots, OUT / "mailcheck/live.png", columns=4, cell=(250, 226),
+          title="as it ran on the private desktop: a check that found 3 messages, 40 ms ticks, one capture every 120 ms, x2")
+    records = mail_flown()
+    for case, screen in (("sylph_1080p", (1920, 1080)), ("mave_1080p", (1920, 1080)), ("again_loop", (1920, 1080)),
+                         ("switched_under_it", (1920, 1080))):
+        canvas = mail_trail(records, case, screen)
+        save_png(OUT / ("mailcheck/trail_%s.png" % case), shrink(canvas, 2))
+    print("wrote mailcheck/frames_*.png, mailcheck/scale_*.png, mailcheck/live.png, mailcheck/trail_*.png")
+    # the tray menu in three languages, the airframe chosen marked
+    for lang in ("ja", "zh", "en"):
+        for airframe in (0, 1):
+            name = "mailcheck/menu_%s_a%d" % (lang, airframe)
+            with MailRun(show="menu", lang=lang, ini={"airframe": airframe}) as run:
+                time.sleep(0.3)
+                items = mascot_menu_items(run.log)
+            popups = set(p for p, _ty, _i, _s, _t in items if any(q.startswith(p + ".") for q, *_rest in items))
+            lines = ["%s%-5s %-9s %s %s" % (
+                "    " * path.count("."),
+                "popup" if path in popups else ("radio" if ty == 0x0200 else ("bar" if ty == 0x0800 else "item")),
+                "" if path in popups else "id=%-6d" % i, "(o)" if s & 8 else "   ", t)
+                for path, ty, i, s, t in items]
+            save_png(OUT / (name + ".png"), text_surface(lines, width=520))
+            texts = MAIL_TEXTS[lang]
+            want = [("0", 0x0000, None, 0, texts[0]), ("0.0", 0x0200, 40003, 8 if airframe == 0 else 0, texts[1]),
+                    ("0.1", 0x0200, 40004, 8 if airframe == 1 else 0, texts[2]), ("1", 0x0000, 40001, 0, texts[3]),
+                    ("2", 0x0000, 40005, 0, texts[4]), ("3", 0x0800, 0, 3, "-"), ("4", 0x0000, 40002, 0, texts[5])]
+            # (a popup's id is whatever handle the system gave its submenu: not compared)
+            same = len(items) == len(want) and all(
+                (p, ty, s, t) == (wp, wty, ws, wt) and (wid is None or i == wid)
+                for (p, ty, i, s, t), (wp, wty, wid, ws, wt) in zip(items, want))
+            if not same:
+                print("MISMATCH mail checker menu (%s, airframe %d): got %s" % (lang, airframe, items))
+                bad += 1
+    # the settings dialog in three languages, as the system renders it
+    items = []
+    ini_by_lang = {"ja": {"server": "mail.example.ne.jp", "account": "yukikaze", "port": "995", "protocol": "0",
+                          "security": "2", "interval": "10", "sound": "1", "airframe": "0", "always": "1"},
+                   "zh": {"server": "pop.example.cn", "account": "snow", "protocol": "1", "security": "1", "interval": "30",
+                          "sound": "0", "airframe": "1"},
+                   "en": {}}
+    kept = "YukikazeDesktop/mailcheck/mail.example.ne.jp:995/yukikaze"
+    assert keep_password(kept, "yukikaze", "sylph")
+    try:
+        for lang in ("ja", "zh", "en"):
+            with MailRun(show="settings", lang=lang, ini=ini_by_lang[lang]) as run:
+                dlg = run.dialog()
+                time.sleep(0.4)
+                items.append(("settings dialog, %s%s" % (lang, " (password kept)" if lang == "ja" else ""),
+                              capture_printwindow(dlg, 0x00E8E8E8)))
+                if (lang == "ja") != run.visible(dlg, "hint"):
+                    print("MISMATCH mail settings (%s): the password hint is shown where %s" % (
+                        lang, "no password is kept" if lang != "ja" else "one is"))
+                    bad += 1
+    finally:
+        forget_password(kept)
+    cell = (max(s.w for _c, s in items) + 12, max(s.h for _c, s in items) + 34)
+    sheet(items, OUT / "mailcheck/settings_dialogs.png", columns=3, cell=cell,
+          title="The mail checker's settings dialog, ja / zh / en (PrintWindow)")
+    print("wrote mailcheck/menu_*.png, mailcheck/settings_dialogs.png")
+    return bad
+
+
+@register("mail_flow")
+def case_mail_flow(_):
+    """The mail checker live, against a mail server of the harness's own on 127.0.0.1 (in the clear - the
+    way the settings never offer, and the file does): a check on its thread, what becomes of its count
+    (a flight only where more came, or always; none where none; more while the plane is in the air), the
+    flight as the timer runs it and its end; failures as balloons, told once each until a check gets
+    through; no such server, a closed port, no password kept, and a certificate the system does not
+    trust (the product trusts the system's store only: its refusal of the tests' own certificate is the
+    positive control); the settings dialog driven end to end; and a 2003 mailsave.dat taken over.
+    Passwords are kept under names of the test's own for the while, and removed again."""
+    said = []                                         # what was found wrong
+    server = CountServer()
+    kept = []                                         # credentials of the test's own: removed at the end
+    screen = (user32.GetSystemMetrics(SM_CXSCREEN), user32.GetSystemMetrics(SM_CYSCREEN))
+    ja = dict((k, v.replace("\\n", "\n")) for k, v in strings("ja").items())     # said as the program says it
+
+    def fail(what):
+        print("MISMATCH mail flow: %s" % what)
+        said.append(what)
+
+    def checks(run, count):
+        """Waits for the `count`-th check's result; -> every "check" record so far."""
+        deadline = time.time() + 20
+        while time.time() < deadline and len([r for r in run.records() if r[0] == "check"]) < count:
+            time.sleep(0.03)
+        return [r for r in run.records() if r[0] == "check"]
+
+    def next_check_in(run):
+        """How far off the checker says its next check is, in ms ("next check in 60000 ms")."""
+        return [r for r in run.records() if r[:2] == ("other", "next")][-1][2].split()[2]
+
+    def balloons(run):
+        return [r for r in run.records() if r[0] == "balloon"]
+
+    def founds(run):
+        return [r for r in run.records() if r[0] == "found"]
+
+    def flights_flown(run):
+        """[[tick record, ...], ...]: the ticks of each flight of the run, from its "found" to what ended
+        it - the next mail found, or the screen's left edge."""
+        out, current = [], None
+        for r in run.records():
+            if r[0] == "found":
+                current = []
+                out.append(current)
+            elif r[0] == "tick" and current is not None:
+                current.append(r)
+            elif r[0] == "end":
+                current = None
+        return out
+
+    def unlike_recording(case, flight, whole):
+        """How many of a live flight's ticks differ from the recorded flight `case`'s - every value, and the
+        window where the flight is - over the flight's ticks; with `whole`, a flight that did not last as
+        many ticks as the recording's counts as one more."""
+        wrong = sum(1 for want, got in zip(recorded[case], flight)
+                    if any(got[1].get(k) != v for k, v in want[1].items())
+                    or got[2] != want[2] + (want[2][0] + 82, want[2][1] + 80))
+        return wrong + (abs(len(recorded[case]) - len(flight)) if whole else 0)
+
+    # the ticks the original flew on each screen the vectors have, the first flight of each case
+    recorded, case, closed = {}, None, set()
+    for line in MAIL_FLIGHT_FILE.read_text(encoding="ascii").splitlines():
+        if line.startswith("C "):
+            case = line.split()[1]
+            recorded[case] = []
+        elif line[:1] in "RT" and case and case not in closed:
+            if line[0] == "R":
+                closed.add(case)                      # (a flight started over is not the first)
+            else:
+                recorded[case].append(mail_want(line))
+
+    def flight_end(run):
+        """Waits for the flight in the air to end (the window hidden again); -> its length in ticks."""
+        before = len([r for r in run.records() if r[0] == "tick"])
+        run.wait_log(lambda r: r[0] == "end", timeout=20)
+        ticks = [r for r in run.records() if r[0] == "tick"]
+        if run.shown():
+            fail("the window is still shown after the flight ended")
+        return len(ticks) - before
+
+    def started(ini, user="yk", secret="pw", **how):
+        """A checker whose account's password is kept for it, as a user's would be."""
+        target = mail_target(ini["server"], mail_port(ini), user)
+        assert keep_password(target, user, secret)
+        kept.append(target)
+        return MailRun(ini=ini, **how)
+
+    base = {"server": "127.0.0.1", "port": server.port, "protocol": "0", "security": "0", "account": "yk",
+            "interval": "30"}
+    edge = (screen[0], screen[1] - 180)                # where every flight starts
+
+    def phases():
+        # ---- a flight only where more came than the last check counted
+        run = started(dict(base, sound="0"))
+        try:
+            server.count = 0
+            run.check()                               # the check timer's message: a check goes out now
+            if checks(run, 1)[0][1] != 0 or run.shown():
+                fail("no mail, and yet a flight")
+            server.count = 3
+            run.check()
+            run.wait_log(lambda r: r[0] == "found")
+            f = founds(run)[-1][1]
+            if (f["at"], f["thread"], f["sound"], f["region"]) != (edge, "new", 0, 0):
+                fail("the flight does not start as the original's would: %r (the screen is %r)" % (f, screen))
+            server.count = 3                         # the same count: no flight
+            run.check()
+            checks(run, 3)
+            time.sleep(0.2)
+            if len(founds(run)) != 1:
+                fail("the count did not rise, and yet another flight")
+            server.count = 2                         # fewer: none either
+            run.check()
+            checks(run, 4)
+            time.sleep(0.2)
+            if len(founds(run)) != 1:
+                fail("the count fell, and yet another flight")
+            server.count = 5                         # more came while the plane is in the air: it starts over
+            run.check()
+            run.wait_log(lambda r: r[0] == "found" and r[1]["thread"] == "run")
+            f = founds(run)[-1][1]
+            if (f["at"], f["region"]) != (edge, -1):
+                fail("mail found while flying: %r" % (f,))
+            ticks = flight_end(run)
+            if ticks < 10 or len([r for r in run.records() if r[0] == "end"]) != 1:
+                fail("the flight ended at once, or twice: %d ticks" % ticks)
+            # the flights as the 40 ms timer flew them, tick for tick, where the vectors have this screen
+            case = "sylph_%dx%d" % screen
+            if case in recorded:
+                flown = flights_flown(run)
+                wrong = sum(unlike_recording(case, flight, False) for flight in flown[:-1])
+                wrong += unlike_recording(case, flown[-1], True)
+                if wrong:
+                    fail("the flights as the timer flew them differ from the recording of %s in %d places" % (case, wrong))
+            else:
+                print("(the vectors have no %d x %d screen: the live flight is not compared tick for tick)" % screen)
+            if next_check_in(run) != "1800000":
+                fail("after a check that got through the next is not a whole interval away: %s ms" % next_check_in(run))
+            if server.sessions < 5:
+                fail("%d sessions served for 5 checks" % server.sessions)
+        finally:
+            run.close()
+        # ... and always, where [mailcheck] always says so: the same count flies again
+        run = started(dict(base, always="1", sound="1"))
+        try:
+            server.count = 3
+            run.check()
+            run.wait_log(lambda r: r[0] == "found")
+            if founds(run)[-1][1]["sound"] != 1:
+                fail("the sound the settings chose is not the flight's")
+            server.count = 3
+            run.check()
+            run.wait_log(lambda r: r[0] == "found" and r[1]["thread"] == "run")
+            flight_end(run)
+        finally:
+            run.close()
+        # ---- failures: a balloon each, told once until a check gets through; the timer goes on
+        run = started(dict(base))
+        try:
+            server.mode = "refuse"
+            run.check()
+            if checks(run, 1)[0][1] != -6:
+                fail("a refused password is not -6: %r" % (checks(run, 1),))
+            run.wait_log(lambda r: r[0] == "balloon")
+            b = balloons(run)[0]
+            if b[1:3] != (3, ja["mail.box_settings"]) or not b[3].startswith(ja["mail.check_settings"] + "\n"):
+                fail("a refused password is not told as the original's settings box: %r" % (b,))
+            run.check()                               # the same failure once more: not told again
+            checks(run, 2)
+            time.sleep(0.2)
+            if len(balloons(run)) != 1:
+                fail("the same failure is told twice")
+            if next_check_in(run) != "1800000":
+                fail("a refused password is tried again soon: %s ms" % next_check_in(run))
+            server.mode = ""
+            server.count = 1                         # a check that gets through ...
+            run.check()
+            checks(run, 3)
+            flight_end(run)
+            server.mode = "refuse"                    # ... and the failure is told anew
+            run.check()
+            run.wait_log(lambda r: r[0] == "balloon" and len(balloons(run)) == 2)
+            server.mode = "gone"                      # the connection cut before a word of the count
+            run.check()
+            cut = checks(run, 5)[-1]
+            b = balloons(run)[-1]
+            if (cut[1] not in (-4, -12) or b[2] != ja["mail.box_connection"]
+                    or not b[3].startswith(ja["mail.no_connection"] + "\n")):
+                fail("a connection cut is not the original's connection box: %r %r" % (cut, b))
+            if next_check_in(run) != "60000":
+                fail("no connection is not tried again in a minute: %s ms" % next_check_in(run))
+        finally:
+            run.close()
+        # ---- IMAP counts too
+        run = started(dict(base, protocol="1"))
+        try:
+            server.kind, server.count, server.mode = "imap", 2, ""
+            run.check()
+            run.wait_log(lambda r: r[0] == "found")                # IMAP's count starts a flight as POP3's does
+            if checks(run, 1)[0][1] != 2 or founds(run)[-1][1]["at"] != edge:
+                fail("IMAP: %r %r" % (checks(run, 1), founds(run)[-1]))
+            flight_end(run)
+            server.kind = "pop3"
+        finally:
+            run.close()
+        # ---- no such server, a closed port, no password kept, and a certificate the system does not trust
+        tests = subprocess.Popen([sys.executable, "-I", "-X", "utf8", str(ROOT / "tests" / "mail_server.py"),
+                                  str(ROOT / "build" / "tests" / "mail_server")], cwd=str(ROOT), stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            ready = tests.stdout.readline().decode("utf-8", "replace").strip()
+            ports = dict(p.split("=") for p in ready.split()[1:]) if ready.startswith("READY ") else {}
+            if "pop3s" not in ports:
+                fail("the tests' mail server did not come up: %r" % ready)
+            probe = socket.socket()                  # a port nobody listens on
+            probe.bind(("127.0.0.1", 0))
+            closed = probe.getsockname()[1]
+            probe.close()
+            for what, ini, user, password, result, box, sentence, again in (
+                    ("no such server", dict(base, server="no-such-server.invalid", port="995", security="2"), "yk",
+                     "pw", -2, "mail.box_connection", "mail.no_connection", "60000"),
+                    ("a closed port", dict(base, port=closed, security="2"), "yk", "pw",
+                     -4, "mail.box_connection", "mail.no_connection", "60000"),
+                    ("no password kept", dict(base, account="yk2"), "yk2", None,
+                     -11, "mail.box_settings", "mail.check_settings", "1800000"),
+                    ("a certificate the system does not trust", dict(base, server="localhost", port=ports["pop3s"],
+                                                                     security="2"), "yk", "pw",
+                     -10, "mail.box_system", "mail.cert_error", "1800000")):
+                run = MailRun(ini=ini) if password is None else started(ini, user, password)
+                try:
+                    run.check()
+                    rec = run.wait_log(lambda r: r[0] == "check" and r[1] < 0, timeout=20)
+                    rec = [r for r in rec if r[0] == "check"][-1]
+                    run.wait_log(lambda r: r[0] == "balloon")
+                    b = balloons(run)[-1]
+                    if rec[1] != result or b[1:3] != (3, ja[box]) or not b[3].startswith(ja[sentence] + "\n"):
+                        fail("%s: result %d, balloon %r (wanted %d, told in %s)" % (what, rec[1], b, result, box))
+                    if next_check_in(run) != again:
+                        fail("%s: the next check is in %s ms, not %s" % (what, next_check_in(run), again))
+                finally:
+                    run.close()
+            if "pop3s" in ports:
+                silent = SilentServer()
+                try:
+                    mail_flow_dialog(server, ports, silent, ja, fail, started, kept)
+                finally:
+                    silent.close()
+        finally:
+            tests.stdin.close()                      # the server ends with its standard input
+            try:
+                tests.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                tests.kill()
+        mail_flow_legacy(ja, fail, kept)
+
+    try:
+        phases()
+    finally:
+        for target in kept:
+            forget_password(target)
+        server.close()
+    print("mail_flow: %d mismatch(es)" % len(said))
+    return len(said)
+
+
+def mail_flow_dialog(server, ports, silent, ja, fail, started, kept):
+    """The settings dialog driven end to end (the harness's modeless copy): what it opens with, the
+    protocol's own port, the interval's box, the test of the connection, what is wanting said before
+    anything is kept, what OK keeps and where, and what Cancel leaves."""
+    opening = {"server": "127.0.0.1", "account": "bunny", "port": "0", "protocol": "0", "security": "2",
+               "interval": "45", "sound": "1", "airframe": "0"}      # port 0: the protocol's own, which is 995
+    run = started(opening, "bunny", "sylph", show="settings")
+    old = kept[-1]
+    try:
+        dlg = run.dialog(ja["mail.settings_title"])
+        for name, text in (("host", "127.0.0.1"), ("account", "bunny"), ("password", ""), ("port", "995"),
+                           ("interval", "45")):
+            if run.get(dlg, name) != text:
+                fail("the dialog opens with %s = %r, not %r" % (name, run.get(dlg, name), text))
+        if (run.selected(dlg, "protocol"), run.selected(dlg, "security"), run.selected(dlg, "sound")) != (0, 1, 1):
+            fail("the lists do not open on what is set")
+        if (run.checked(dlg, "port_default"), run.enabled(dlg, "port"), run.checked(dlg, "always"),
+                run.visible(dlg, "hint")) != (True, False, False, True):
+            fail("the port's check box, the port field, the always box or the password hint is not as a kept password "
+                 "and a standard port have them")
+        # the protocol's own port follows the protocol and the way of connecting
+        run.select(dlg, "security", 0)                # STARTTLS
+        run.select(dlg, "protocol", 1)                # IMAP
+        if run.get(dlg, "port") != "143":
+            fail("IMAP over STARTTLS is not port 143 by default: %r" % run.get(dlg, "port"))
+        run.click(dlg, "port_default")                # a port of the user's own
+        run.put(dlg, "port", "1234")
+        run.select(dlg, "protocol", 0)
+        if (run.checked(dlg, "port_default"), run.enabled(dlg, "port"), run.get(dlg, "port")) != (False, True, "1234"):
+            fail("a port of the user's own does not stand a change of protocol: %r" % (run.get(dlg, "port"),))
+        run.click(dlg, "port_default")                # the protocol's own again
+        if (run.checked(dlg, "port_default"), run.enabled(dlg, "port"), run.get(dlg, "port")) != (True, False, "110"):
+            fail("back to the protocol's own port: %r" % (run.get(dlg, "port"),))
+        # the interval: what is out of range when the edit is left is the original's box, and the last value
+        # in range put back (as the vectors have it: "E 0 30 = 1 30", "E 00 30 = 1 30", "E - 30 = 1 30")
+        for text in ("0", "00", ""):
+            run.put(dlg, "interval", text)
+            run.leave(dlg, "interval")
+            if run.answer(ja["mail.err_interval_title"]) != ja["mail.err_interval"] or run.get(dlg, "interval") != "45":
+                fail("the interval %r left: not the original's box, or not 45 put back" % text)
+        run.put(dlg, "interval", "7")
+        run.put(dlg, "interval", "0")              # OK does not take the focus from an edit: the box comes for OK
+        run.ok(dlg)
+        if run.answer(ja["mail.err_interval_title"]) != ja["mail.err_interval"]:
+            fail("OK with a 0 standing: not the original's box")
+        saved = [r for r in run.wait_log(lambda r: r[:2] == ("other", "saved")) if r[:2] == ("other", "saved")][-1][2]
+        if run.get(dlg, "interval").strip() != "7" or "interval=7 " not in saved:
+            fail("after the box: the edit shows %r, and what OK kept says %r" % (run.get(dlg, "interval"), saved))
+    finally:
+        run.close()                                  # (each part a run of its own: 20 seconds is all a run has)
+    # what is wanting is said, and nothing kept
+    run = started(opening, "bunny", "sylph", show="settings")
+    try:
+        dlg = run.dialog(ja["mail.settings_title"])
+        run.put(dlg, "host", "")
+        run.ok(dlg)
+        if run.answer(ja["mail.box_settings"]) != ja["mail.err_server"]:
+            fail("no server: not said so")
+        run.put(dlg, "host", "127.0.0.1")
+        run.put(dlg, "account", "")
+        run.ok(dlg)
+        if run.answer(ja["mail.box_settings"]) != ja["mail.err_account"]:
+            fail("no account: not said so")
+        run.put(dlg, "account", "yk2")
+        run.click(dlg, "port_default")
+        run.put(dlg, "port", "70000")
+        run.ok(dlg)
+        if run.answer(ja["mail.box_settings"]) != ja["mail.err_port"]:
+            fail("a port out of range: not said so")
+        if any(ini_values(run.ini, "mailcheck").get(k) != v for k, v in opening.items()):
+            fail("something was kept although a field was wanting: %r" % (ini_values(run.ini, "mailcheck"),))
+    finally:
+        run.close()
+    # the test of the connection: the product trusts the system's store only, so the tests' own
+    # certificate is refused - and STARTTLS is not to be had from the clear server
+    run = started(opening, "bunny", "sylph", show="settings")
+    try:
+        dlg = run.dialog(ja["mail.settings_title"])
+        run.click(dlg, "port_default")
+        run.put(dlg, "host", "localhost")
+        run.put(dlg, "port", ports["pop3s"])
+        run.select(dlg, "protocol", 0)
+        run.select(dlg, "security", 1)                # SSL/TLS
+        run.put(dlg, "account", "yk")
+        run.put(dlg, "password", "pw")
+        run.click(dlg, "test")
+        run.wait_log(lambda r: r == ("other", "dialog", "test result=-10"))
+        if not run.get(dlg, "status").startswith(ja["mail.cert_error"] + "\n"):
+            fail("the test of a certificate the system does not trust says: %r" % run.get(dlg, "status"))
+        run.put(dlg, "host", "127.0.0.1")
+        run.put(dlg, "port", server.port)
+        run.select(dlg, "security", 0)                # STARTTLS, which the clear server refuses
+        run.click(dlg, "test")
+        run.wait_log(lambda r: r == ("other", "dialog", "test result=-9"))
+        if not run.get(dlg, "status").startswith(ja["mail.tls_error"] + "\n"):
+            fail("the test of a refused STARTTLS says: %r" % run.get(dlg, "status"))
+    finally:
+        run.close()
+    # OK: the settings to yukikaze.ini, the password to the Credential Manager under the new account's
+    # name, and the account before not left behind there
+    run = started(opening, "bunny", "sylph", show="settings")
+    try:
+        dlg = run.dialog(ja["mail.settings_title"])
+        run.put(dlg, "host", "127.0.0.1")
+        run.put(dlg, "account", "yk2")
+        run.click(dlg, "port_default")
+        run.put(dlg, "port", "1234")
+        run.select(dlg, "protocol", 1)                # IMAP
+        run.select(dlg, "security", 0)                # STARTTLS
+        run.select(dlg, "sound", 0)
+        run.click(dlg, "always")
+        run.put(dlg, "password", "s3cret-パス")
+        run.put(dlg, "interval", "12")
+        run.ok(dlg)
+        run.wait_log(lambda r: r == ("other", "dialog", "OK kept (modeless)"))
+        ini = ini_values(run.ini, "mailcheck")
+        want = {"server": "127.0.0.1", "port": "1234", "protocol": "1", "security": "1", "account": "yk2",
+                "interval": "12", "sound": "0", "always": "1", "airframe": "0"}
+        if ini != dict(want, **dict((k, ini.get(k)) for k in ("x", "y", "desktopx", "desktopy"))) or None in ini.values():
+            fail("what OK kept: %r (wanted %r, the dialog's place, and nothing else - no password)" % (ini, want))
+        if "s3cret" in run.log.read_text(encoding="utf-8-sig", errors="replace"):
+            fail("the password typed is in the log")
+        new = mail_target("127.0.0.1", 1234, "yk2")
+        kept.append(new)
+        if kept_password(new) != "s3cret-パス" or kept_password(old) is not None:
+            fail("the password of the new account is not kept as typed (%r), or the one before is left behind (%r)"
+                 % (kept_password(new), kept_password(old)))
+        if [r for r in run.records() if r[:2] == ("other", "next")][-1][2] != "check in 10000 ms":
+            fail("after OK the next check is not soon: %r" % ([r for r in run.records() if r[:2] == ("other", "next")][-1],))
+    finally:
+        run.close()
+    # no password kept: the hint is not shown, and OK with the field empty is refused
+    alone = {"server": "127.0.0.1", "account": "yk", "port": "1", "protocol": "0", "security": "2", "interval": "30"}
+    run = MailRun(show="settings", ini=dict(alone))
+    try:
+        dlg = run.dialog(ja["mail.settings_title"])
+        if run.visible(dlg, "hint"):
+            fail("the password hint shows where no password is kept")
+        run.ok(dlg)
+        if run.answer(ja["mail.box_settings"]) != ja["mail.err_password"]:
+            fail("no password, and none kept: not said so")
+        run.put(dlg, "password", "pw")
+        run.cancel(dlg)
+        ini = ini_values(run.ini, "mailcheck")
+        if (not run.gone(dlg) or any(ini.get(k) != str(v) for k, v in alone.items())
+                or kept_password(mail_target("127.0.0.1", 1, "yk")) is not None):
+            fail("Cancel kept something, or did not close the dialog: %r" % (ini,))
+    finally:
+        run.close()
+    # the dialog as the menu opens it, modal: Cancel keeps nothing but its place; OK keeps
+    alone_target = mail_target("127.0.0.1", 1, "yk")
+    for what, ctl_id, typed in (("Cancel", 2, None), ("OK", 1, "pw")):
+        run = MailRun(show="settings-modal", ini=dict(alone))
+        try:
+            dlg = run.dialog(ja["mail.settings_title"])
+            if typed:
+                run.put(dlg, "password", typed)
+            user32.PostMessageW(dlg, WM_COMMAND, ctl_id, 0)
+            run.wait_log(lambda r: r == ("other", "dialog", "(modal): result %d" % ctl_id))
+            if not run.gone(dlg):
+                fail("the modal settings dialog did not close on %s" % what)
+            if (kept_password(alone_target) is not None) != bool(typed):
+                fail("%s on the modal settings dialog: the password is %s" % (
+                    what, "kept" if kept_password(alone_target) is not None else "not kept"))
+        finally:
+            run.close()
+            forget_password(alone_target)
+    # a check of the period's still out: the test of the connection says so instead of starting another
+    run = started({"server": "127.0.0.1", "port": silent.port, "protocol": "0", "security": "0", "account": "yk",
+                   "interval": "30"}, show="settings")
+    try:
+        dlg = run.dialog(ja["mail.settings_title"])
+        run.check()                                  # reaches the silent server, and waits there
+        deadline = time.time() + 5
+        while time.time() < deadline and not silent.held:
+            time.sleep(0.03)
+        run.click(dlg, "test")
+        if run.get(dlg, "status") != ja["mail.test_busy"]:
+            fail("a test asked for while a check is out says: %r" % run.get(dlg, "status"))
+    finally:
+        run.close()
+
+
+def mail_flow_legacy(ja, fail, kept):
+    """A mailsave.dat of 2003 taken over: the original's own block, as the vectors recorded it writing one -
+    the file only read; and files that never were one, left alone."""
+    lines = MAIL_DIALOG_FILE.read_text(encoding="ascii").splitlines()
+    folder = OUT / "mailcheck" / ("legacy_%d" % (time.time_ns() & 0x7FFFFFFF))
+    folder.mkdir(parents=True)
+    try:
+        good = [line for line in lines if line.startswith("L ") and line.endswith(" = pop.example.jp yukikaze sylph 10 1 0 600000")]
+        assert len(good) == 1
+        path = folder / "mailsave.dat"
+        path.write_bytes(bytes.fromhex(good[0].split()[1]))
+        before = path.read_bytes()
+        legacy = mail_target("pop.example.jp", 995, "yukikaze")
+        kept.append(legacy)
+        run = MailRun(show="legacy=" + str(path))
+        try:
+            run.wait_log(lambda r: r[0] == "other" and r[1] == "imported")
+            ini = ini_values(run.ini, "mailcheck")
+            want = {"server": "pop.example.jp", "account": "yukikaze", "port": "0", "protocol": "0", "security": "2",
+                    "interval": "10", "sound": "1", "airframe": "0"}
+            if any(ini.get(k) != v for k, v in want.items()) or kept_password(legacy) != "sylph":
+                fail("the mailsave.dat taken over: %r, password %r" % (ini, kept_password(legacy)))
+            if path.read_bytes() != before:
+                fail("the mailsave.dat was touched")
+            if [r for r in run.records() if r[:2] == ("other", "next")][-1][2] != "check in 10000 ms":
+                fail("after the import the next check is not soon")
+        finally:
+            run.close()                              # before its first check: nothing is asked of pop.example.jp
+        for number, line in enumerate([l for l in lines if l.startswith("L ") and l is not good[0]]):
+            path = folder / ("junk%d.dat" % number)
+            path.write_bytes(bytes.fromhex(line.split()[1]))
+            run = MailRun(show="legacy=" + str(path))
+            try:
+                run.wait_log(lambda r: r[0] == "other" and r[1] == "not")
+                if "server" in ini_values(run.ini, "mailcheck"):
+                    fail("a file that never was a mailsave.dat was taken over: %r" % line[-80:])
+            finally:
+                run.close()
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)     # this test's scratch, nothing else
 
 
 def main():
