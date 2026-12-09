@@ -155,10 +155,36 @@ def test_gdi_out_of_bounds():
     return ("PASS" if rc == 0 else "FAIL"), out
 
 
+def test_image_files():
+    """The photo stands' picture reading (src/app/image_file, through the Windows Imaging Component)
+    against pictures made from nothing: BMP, PNG and JPEG; a JPEG turned by the EXIF orientation stored
+    in it; transparent pixels on white; nothing enlarged, nothing that is no picture accepted."""
+    sys.path.insert(0, str(ROOT / "tests"))
+    import pictures
+    folder = OUT / "pictures"
+    lines = []
+    for name, tol, rows in pictures.make(folder):
+        lines.append("%s %d %d %d %s" % (name, tol, len(rows), len(rows[0]),
+                                         " ".join("%d,%d,%d" % c for row in rows for c in row)))
+    spec = folder / "spec.txt"
+    spec.write_text("\n".join(lines) + "\n", encoding="ascii", newline="\n")
+    bin_dir, inc_dir, env = toolchain_env()
+    built = console_exe(bin_dir, env, "image_file_runner",
+                        ["tests/image_file_runner.cpp", "src/app/image_file.cpp", "src/app/gdi.cpp", "src/app/app.cpp",
+                         "src/app/dialog.cpp", "src/app/settings.cpp", "src/app/i18n.cpp", "src/i18n/strings_gen.cpp",
+                         "src/win_compat.cpp"],
+                        libs=["-lcomctl32", "-lcomdlg32", "-lshell32", "-lgdi32", "-luser32", "-lole32", "-lmsimg32",
+                              "-luxtheme", "-lshlwapi"])
+    if isinstance(built, tuple):
+        return "FAIL", built[1]
+    rc, out = run([str(built), str(folder), str(spec)], env)
+    return ("PASS" if rc == 0 else "FAIL"), out
+
+
 TESTS = [("emu.selftest", test_emu_selftest), ("golden.analog_hands", test_golden_analog),
          ("golden.digital_frames", test_golden_digital), ("golden.calendar", test_golden_calendar),
          ("golden.calculator", test_golden_calculator), ("golden.photostand", test_golden_photostand),
-         ("gdi.oob", test_gdi_out_of_bounds),
+         ("gdi.oob", test_gdi_out_of_bounds), ("image.formats", test_image_files),
          ("memo.store", test_memo_store),
          ("i18n.detect", test_i18n_detect)]
 
