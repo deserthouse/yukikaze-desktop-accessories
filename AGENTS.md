@@ -45,6 +45,7 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py digital_exact   # 像素级对拍（需原件 + unicorn）
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py memo_exact memo_flow memo_import   # 备忘：对拍 / 真实控件流程 / 导入
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py calendar_exact calendar_langs   # 月历：三语像素对拍（需原件 + unicorn）/ 三语美术截图
+.venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py calc_exact calc_shots   # 计算器：像素对拍 + 与原版一致的序列（需原件 + unicorn）/ 三语截图
 .venv/Scripts/python.exe -I -X utf8 tools/emu.py <变体> <时> <分> <秒>    # 原版 ANALOG WM_PAINT 的指针多边形
 ```
 
@@ -86,3 +87,15 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
   圆顶模型补。**别再用逐行插值去字**：会留横向条纹，长词还会在牌面两端留残端。
 - **截图台启动配件必须显式传 `--lang`**：本机系统界面语言是简中，不带 `--lang` 默认就是简中界面
   （连美术一起变）。给门禁加语言或变体之前先做阳性对照——先确认"错的程序"会让它报错，再信它的通过。
+- 计算器（`src/accessories/calculator_model.*` + `calculator.*`）：**外观对拍、运算重写**。布局、键面、
+  键盘映射、启动画面录自原版（`tests/golden/calculator_frames.txt`）；运算与按键语义按正确做法重写，
+  `calculator::Calc` 与精确分数规范 `RefCalc`（`tools/golden_vectors.py`）必须同步改，然后重录 keys 向量
+  （`tools/golden_vectors.py calculator`）并跑 `tools/test.py golden.calculator` 与 `shoot.py calc_exact`。
+  原版的运算不能当参考（截断、负数出 E、百分数错、内存键坏，清单在 project_status.md）。
+- `calc_exact` 里"与原版一致"的序列名单（`CALC_AGREED`）只能实证挑：先逐键比对原版与模型，全部一致的才
+  进名单。凭印象列的名单错过 5 条。
+- `calculator::BuildPlan` 的末项是"present"（`bmp == -1`），不是绘制；窗口只画 `plan[1 .. count-2]`，画了
+  末项等于整帧被机身盖回去。窗口形状取自**启动画面** BMP109 的色键（原版如此裁切）。
+- 程序日志行 `calculator: powered= display= b= c= m= e= held=` 是截图台读取状态的接口（`CALC_LINE`）；
+  E 标志 1 = 亮，问原版的绘制代码时要传 `flag_e = 0`（它的约定是 0 = 亮、0xFF = 灭）。
+- 截图台的 `--show on` 让计算器跳过启动画面、`--show splash` 永不通电；断言缩放后的窗口尺寸要四舍五入。
