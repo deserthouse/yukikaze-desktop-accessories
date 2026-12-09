@@ -29,9 +29,13 @@ DEFAULT_MINGW = r"C:\Program Files (x86)\CodeBlocks\MinGW"
 COMMON_DEFINES = ["-DUNICODE", "-D_UNICODE", "-DWINVER=0x0A00", "-D_WIN32_WINNT=0x0A00", "-D_WIN32_IE=0x0700"]
 # -msse2 -mfpmath=sse: every x86_64 CPU has SSE2, and it gives IEEE double arithmetic regardless of
 # the x87 control word.  The clock needle geometry is truncated per product and must be bit-exact.
+# -mstackrealign: 32-bit Windows promises no more than 4-byte stack alignment when it calls a window
+# procedure (measured on this machine: esp % 16 is 12 on some paths and 4 on others), while GCC lays
+# out 16-byte-aligned SSE spill slots on the assumption of 12 - a store to one of those on the other
+# path is an access violation.  Every function now realigns the stack it is given.
 CXXFLAGS = ["-std=gnu++11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-unknown-pragmas",
             "-Wno-write-strings", "-Wno-missing-field-initializers", "-fno-exceptions", "-fno-rtti",
-            "-msse2", "-mfpmath=sse"] + COMMON_DEFINES
+            "-msse2", "-mfpmath=sse", "-mstackrealign"] + COMMON_DEFINES
 LIBS = ["-lcomctl32", "-lcomdlg32", "-lshell32", "-lgdi32", "-lwinmm", "-lmsimg32", "-luxtheme", "-lws2_32",
         "-lsecur32", "-lcrypt32", "-ladvapi32", "-lole32", "-lshlwapi", "-static-libgcc", "-static-libstdc++"]
 
