@@ -675,6 +675,222 @@ class CalendarOracle:
         assert len(calls) == 1, calls
         return calls[0][1][1], calls[0][1][2]
 
+
+class CalculatorOracle:
+    """The original CALCULATOR<n> window procedure, interpreted over the handle-level GDI model.
+
+    CALCULATOR1 and CALCULATOR2 are the same code over the same globals; they differ in constants
+    (the window's size, the keys' rectangles, where the digits go) and in which key got which id.
+
+    The keys were owner-drawn BUTTON windows: press() sends the WM_COMMAND a click on one of them
+    made, draw_item() the WM_DRAWITEM it answered, key() the WM_KEYDOWN the original also took (it
+    clicks a key for it).  What the original keeps - the strings its panels show, its flags - is
+    read back from its globals; put() writes them, so a paint can be recorded for any state.
+    """
+
+    WNDPROC, COMMAND, KEYBOARD = 0x401D20, 0x4027D0, 0x403860
+    COMPUTE, APPEND, RESET, HAS_POINT = 0x401000, 0x403260, 0x403350, 0x403330
+    MAKE_BUTTON, REGION_BUILDER = {1: 0x403650, 2: 0x4035E0}, {1: 0x4036C0, 2: 0x403650}
+    SIZE = {1: (315, 191), 2: (190, 115)}              # the window, which is also the body bitmap
+    # its state: six 32-byte strings, then the flags
+    G_EXPRESSION, G_ENTRY, G_DISPLAY, G_MEMORY, G_LINE_B, G_LINE_C = 0x40D9D8, 0x40D9F8, 0x40DA18, 0x40DA38, 0x40DA58, 0x40DA78
+    G_PREVOP, G_FLAG_M, G_OK, G_HAS_POINT, G_PENDING, G_FLAG_E, G_MODE = (
+        0x40DA98, 0x40DA99, 0x40DA9C, 0x40DAA0, 0x40DAA1, 0x40DAA2, 0x40DAA3)
+    G_BUTTONS, G_SHOW_DIGITS = 0x40D974, 0x40DB18      # the keys' window handles by index; 0 = still the start picture
+    WM_CREATE, WM_DESTROY, WM_DRAWITEM, WM_KEYDOWN, WM_TIMER, WM_NCHITTEST, WM_RBUTTONDOWN = (
+        0x0001, 0x0002, 0x002B, 0x0100, 0x0113, 0x0084, 0x0204)
+    WM_TRAY = 0x8064                                     # the tray icon's callback message (lParam = the mouse message)
+    VK_SHIFT, VK_CONTROL = 0x10, 0x11
+
+    def __init__(self, variant):
+        self.variant = variant
+        self.e = PeEmu("CALCULATOR/CALCULATOR%d.EXE" % variant)
+        self.hwnd, self.inst, self.paint_dc = 0x100, 0x400000, 0x777
+        self.cursor = (0, 0)
+        self.rect = (0, 0) + self.SIZE[variant]         # GetWindowRect's answer
+        self.screen = (1920, 1080)
+        self.keys = {}                                   # what GetKeyState answers, by virtual key
+        self.windows, self.classes = [], []
+        self.gdi = GdiModel(self.e, lambda res_id: bitmap_size(self.e.pe, res_id))
+        self.e.on_api = self.api
+        # as with the calendars: the region builder reads the body bitmap back pixel by pixel to cut the
+        # window region out of the colour key; the rebuild takes the same shape from the key itself
+        self.e.stub_function(self.REGION_BUILDER[variant], 0)
+        self.commands = []                               # (wparam, lparam) of every call of the key handler
+
+        def on_command(uc, _address, _size, _user):
+            esp = uc.reg_read(UC_X86_REG_ESP)
+            self.commands.append(struct.unpack("<2I", bytes(uc.mem_read(esp + 4, 8))))
+        self.e.uc.hook_add(UC_HOOK_CODE, on_command, begin=self.COMMAND, end=self.COMMAND)
+        self.message(WM_CREATE, self.inst)
+
+    def api(self, name, a):
+        e = self.e
+        if name == "GetWindowLongA":
+            return self.inst if a[1] == 0xFFFFFFFA else 0            # GWL_HINSTANCE
+        if name == "GetCursorPos":
+            e.wr(a[0], struct.pack("<ii", *self.cursor))
+            return 1
+        if name == "BeginPaint":
+            e.wr(a[1], struct.pack("<I", self.paint_dc))             # ps.hdc
+            return self.paint_dc
+        if name == "GetWindowRect":
+            e.wr(a[1], struct.pack("<4i", *self.rect))
+            return 1
+        if name == "GetKeyState":
+            return self.keys.get(a[0], 0)
+        if name == "GetSystemMetrics":
+            return self.screen[a[0]] if 0 <= a[0] < 2 else 0
+        if name == "GetPrivateProfileIntA":
+            self.events.append((name, [e.cstr(v).decode("cp932", "replace") if v else None for v in a[:2]] + [_s32(a[2])]))
+            return a[2]                                             # the default: no ini is read here
+        if name == "GetPrivateProfileStringA":
+            text = e.cstr(a[2]) if a[2] else b""
+            e.wr(a[3], text + b"\0")
+            return len(text)
+        if name == "CreateWindowExA":
+            win = {"class": e.cstr(a[1], 64).decode("ascii", "replace"), "text": e.cstr(a[2], 64) if a[2] else b"",
+                   "style": a[3], "x": _s32(a[4]), "y": _s32(a[5]), "w": _s32(a[6]), "h": _s32(a[7]),
+                   "parent": a[8], "id": a[9]}
+            win["hwnd"] = e.new_handle()
+            self.windows.append(win)
+            return win["hwnd"]
+        if name == "RegisterClassExA":
+            wc = a[0]                                                 # WNDCLASSEXA: wndproc +8, name +40
+            self.classes.append({"name": e.cstr(e.u32(wc + 40)).decode("ascii", "replace"), "wndproc": e.u32(wc + 8),
+                                 "style": e.u32(wc + 4)})
+            return 1
+        if name in ("HeapAlloc", "LoadMenuA", "GetSubMenu", "LoadIconA", "LoadCursorA", "CreatePolyPolygonRgn"):
+            return e.malloc(a[2]) if name == "HeapAlloc" else e.new_handle()
+        if name in ("SendMessageA", "PostMessageA"):
+            # the keyboard handler clicks a key through these: (window, message, wparam, lparam)
+            self.events.append((name, [_s32(v) for v in a]))
+            return 1
+        if name in ("WritePrivateProfileStringA",):
+            self.events.append((name, [e.cstr(v).decode("cp932", "replace") if v else None for v in a[:3]]))
+            return 1
+        if name in ("Sleep", "SetFocus", "SetForegroundWindow", "SetWindowLongA", "CallWindowProcA", "KillTimer",
+                    "SetWindowRgn", "ShowWindow", "UpdateWindow", "DestroyWindow", "PostQuitMessage", "TrackPopupMenu",
+                    "SetTimer", "Shell_NotifyIconA", "InvalidateRect", "SetWindowPos", "PatBlt", "GetMenu",
+                    "AppendMenuA", "CreatePopupMenu"):
+            self.events.append((name, [_s32(v) for v in a]))
+            return 1
+        if name == "DefWindowProcA":
+            # the default hit test: inside the window's rectangle is its client area, outside nothing
+            if a[1] == self.WM_NCHITTEST:
+                x, y = _s32(a[3] & 0xFFFF), _s32((a[3] >> 16) & 0xFFFF)
+                return 1 if 0 <= x < self.rect[2] and 0 <= y < self.rect[3] else -1
+            return 1
+        return self.gdi.api(name, a)
+
+    def message(self, msg, wparam=0, lparam=0):
+        self.gdi.blits, self.events = [], []
+        self.e.call(self.WNDPROC, [self.hwnd, msg, wparam, lparam])
+        return list(self.gdi.blits)
+
+    def text(self, va):
+        """One of the original's 32-byte strings, as text."""
+        return self.e.cstr(va, 32).decode("latin-1")
+
+    # ------------------------------------------------------------------ what it shows
+    def state(self):
+        """What the original keeps, as a dict: its six strings (the big display, the memory, the
+        two tape lines, the expression, the entry) and its flags (M shown, the E state, digits
+        shown, the operator waiting, fine / error, a point typed, an operator pending, the mode)."""
+        e = self.e
+        return {"display": self.text(self.G_DISPLAY), "memory": self.text(self.G_MEMORY),
+                "line_b": self.text(self.G_LINE_B), "line_c": self.text(self.G_LINE_C),
+                "expression": self.text(self.G_EXPRESSION), "entry": self.text(self.G_ENTRY),
+                "flag_m": e.rd(self.G_FLAG_M, 1)[0], "flag_e": e.rd(self.G_FLAG_E, 1)[0],
+                "show": e.rd(self.G_SHOW_DIGITS, 1)[0], "prevop": e.rd(self.G_PREVOP, 1)[0],
+                "ok": _s32(e.u32(self.G_OK)), "has_point": e.rd(self.G_HAS_POINT, 1)[0],
+                "pending": e.rd(self.G_PENDING, 1)[0], "mode": e.rd(self.G_MODE, 1)[0]}
+
+    def put(self, display=None, line_b=None, line_c=None, flag_m=None, flag_e=None, show=None):
+        """Writes what state() reads (any subset), so that paint() can be asked about any state."""
+        e = self.e
+        for text, va in ((display, self.G_DISPLAY), (line_b, self.G_LINE_B), (line_c, self.G_LINE_C)):
+            if text is not None:
+                assert len(text) < 32
+                e.wr(va, text.encode("latin-1") + b"\0" * (32 - len(text)))
+        for value, va in ((flag_m, self.G_FLAG_M), (flag_e, self.G_FLAG_E), (show, self.G_SHOW_DIGITS)):
+            if value is not None:
+                e.wr(va, bytes([value]))
+
+    def paint(self):
+        """One WM_PAINT; -> [Blit]."""
+        return self.message(WM_PAINT)
+
+    def power_on(self):
+        """The one WM_TIMER the original arms at creation, a second later: the face it opens with
+        (the star map) gives way to the calculator's, and the keys answer from here on."""
+        self.message(WM_TIMER, 1)
+
+    def buttons(self):
+        """{id: (x, y, w, h)} of the original's key windows."""
+        return {w["id"]: (w["x"], w["y"], w["w"], w["h"]) for w in self.windows if w["class"] == "BUTTON"}
+
+    def order(self):
+        """The keys' ids in the order the original created them (its keyboard handler's index)."""
+        return [w["id"] for w in self.windows if w["class"] == "BUTTON"]
+
+    def draw_item(self, ctl_id, selected):
+        """WM_DRAWITEM for one of the keys; -> [Blit] into the key's DC.  The original draws a key
+        pressed only while it is selected AND focused (ODS_SELECTED | ODS_FOCUS), as a clicked
+        BUTTON is once it has taken the focus."""
+        dis = self.e.malloc(48)                                       # DRAWITEMSTRUCT
+        self.e.wr(dis, struct.pack("<7I", 4, ctl_id, 0, 1, 0x11 if selected else 0, 0x300, self.paint_dc) +
+                  struct.pack("<4iI", 0, 0, 0, 0, 0))
+        return self.message(self.WM_DRAWITEM, ctl_id, dis)
+
+    # ------------------------------------------------------------------ what it takes
+    def press(self, ctl_id):
+        """A click on the key `ctl_id`: its WM_COMMAND; -> True if the original repainted."""
+        hwnd = next(w["hwnd"] for w in self.windows if w["id"] == ctl_id and w["class"] == "BUTTON")
+        self.message(WM_COMMAND, ctl_id, hwnd)
+        return any(name == "InvalidateRect" for name, _ in self.events)
+
+    def key(self, vk, shift=False, control=False):
+        """A WM_KEYDOWN of virtual key `vk` with Shift / Ctrl held or not; -> the key id the
+        original clicks for it, or None when it answers nothing to it."""
+        self.keys = {self.VK_SHIFT: 0x8001 if shift else 0, self.VK_CONTROL: 0x8001 if control else 0}
+        self.message(self.WM_KEYDOWN, vk)
+        clicks = [a[0] for name, a in self.events if name == "SendMessageA" and a[1] == 0x0201]
+        assert len(clicks) <= 1, clicks
+        return next((w["id"] for w in self.windows if w["hwnd"] == clicks[0]), None) if clicks else None
+
+    def hit_test(self, x, y):
+        """WM_NCHITTEST at (x, y) in the window; -> the original's answer (signed, as Windows takes it)."""
+        self.cursor = (x, y)
+        self.e.call(self.WNDPROC, [self.hwnd, self.WM_NCHITTEST, 0, ((y & 0xFFFF) << 16) | (x & 0xFFFF)])
+        result = self.e.uc.reg_read(UC_X86_REG_EAX) & 0xFFFF
+        return result - 0x10000 if result & 0x8000 else result
+
+    def right_click(self):
+        """WM_RBUTTONDOWN on the window (outside the keys): the tray menu; -> [event]."""
+        self.message(self.WM_RBUTTONDOWN, 0, 0)
+        return list(self.events)
+
+    def tray(self, mouse_message):
+        """The tray icon's callback (lParam = the mouse message); -> [event]."""
+        self.message(self.WM_TRAY, 1, mouse_message)
+        return list(self.events)
+
+    def destroy(self):
+        """WM_DESTROY: position saved, tray icon removed, quit posted; -> [event]."""
+        self.message(self.WM_DESTROY, 0, 0)
+        return list(self.events)
+
+    def compute(self, a, op, b):
+        """The original's string arithmetic, called directly: dest = a <op> b (op 0..3 = + - * /);
+        -> (what it wrote, its return value: 1 = fine, -1 = error)."""
+        e = self.e
+        dest, va, vb = e.malloc(64), e.malloc(32), e.malloc(32)
+        e.wr(va, a.encode("latin-1") + b"\0")
+        e.wr(vb, b.encode("latin-1") + b"\0")
+        ret = e.call(self.COMPUTE, [dest, va, vb, op])
+        return e.cstr(dest, 64).decode("latin-1"), _s32(ret)
+
 _cache = {}
 
 

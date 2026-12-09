@@ -409,6 +409,549 @@ def write_calendar():
     ], rows)
 
 
+# ---------------------------------------------------------------- calculators
+
+from fractions import Fraction
+from emu import CalculatorOracle
+
+CALC_TAPE_CHARS = {1: 16, 2: 19}                  # how many glyphs of a tape line fit its panel
+CALC_DIGITS = {1: 9, 2: 5}
+CALC_TOKENS = {100 + d: str(d) for d in range(10)}
+CALC_TOKENS.update({110: "+", 111: "-", 112: "*", 113: "/", 114: "=", 115: "AC", 116: "C", 117: "M+", 118: "M-",
+                    119: "MR", 120: "MC", 121: ".", 122: "%"})
+CALC_PRECISION = 16                              # significant digits the remake keeps between operations
+
+
+def calc_fields(b):
+    """One recorded blit as the tuple the vectors carry: x, y, w, h, bmp, sx, sy, rop."""
+    return tuple(int(getattr(b, f)) for f in ("x", "y", "w", "h", "bmp", "sx", "sy")) + (b.rop,)
+
+
+def calc_blit_text(plan):
+    """A plan of such tuples as the vectors spell it."""
+    return " ".join("%d,%d,%d,%d,%d,%d,%d,%x" % b for b in plan)
+
+
+def calc_plan(o, display="", line_b="", line_c="", flag_m=0, flag_e=0xFF, show=1):
+    """The original's WM_PAINT for any state (written straight into its globals, every call from a
+    clean slate): the plan without the final present, as [(x, y, w, h, bmp, sx, sy, rop)]."""
+    o.put(display=display, line_b=line_b, line_c=line_c, flag_m=flag_m, flag_e=flag_e, show=show)
+    plan = [b for b in o.paint() if b.bmp is not None]
+    assert not o.gdi.out_of_bounds and not o.gdi.odd, (o.variant, display, o.gdi.out_of_bounds, o.gdi.odd)
+    return [calc_fields(b) for b in plan]
+
+
+def calc_template(o):
+    """The constants of a variant's paint, read off plans asked of the emulator on the spot: the display
+    cells, the marks and the tape.  Every number is a difference between two plans, and what the plans
+    must have in common is asserted on the way."""
+    v = o.variant
+    base = calc_plan(o, display="1")
+    assert base[0][:5] == (0, 0) + o.SIZE[v] + (101,) and base[1][4] == 104 and base[1][7] == 0xCC0020
+    cell = base[1]                                                    # the rightmost cell, digit 1
+    two = calc_plan(o, display="11")[1:]                              # the plan draws from the right
+    assert two[0] == cell and two[1][1:5] == cell[1:5] and two[1][6:] == cell[6:]   # the same cell, one step left
+    t = {"digit_x": cell[0], "digit_dx": cell[0] - two[1][0], "digit_y": cell[1], "digit_w": cell[2],
+         "digit_h": cell[3], "sheet_x": cell[5], "sheet_dx": cell[5] - two[1][5], "digit_row": cell[6]}
+    for name, text in (("point_y", "."), ("minus_y", "-")):
+        got = calc_plan(o, display=text)[1]
+        assert got[:6] == cell[:6], (text, got)
+        t[name] = got[6]
+    assert calc_plan(o, display="E")[1] == calc_plan(o, display="-")[1]     # the E reads the minus's cell
+    marks = calc_plan(o, display="", flag_m=1, flag_e=1)
+    m, e = marks[1], marks[2]
+    assert len(marks) == 3 and m[4] == 104 and (e[0], m[2], m[3], e[6], e[7]) == (m[0], e[2], e[3], m[6], m[7])
+    assert m[6] == t["point_y"]                                       # both marks sit in the point row
+    t.update(mark_x=m[0], mark_m_y=m[1], mark_e_y=e[1], mark_m_sx=m[5], mark_e_sx=e[5], mark_size=m[2])
+    tape = calc_plan(o, display="", line_b="1", line_c="1")
+    b, c = tape[1:3], tape[3:5]
+    assert len(tape) == 5 and all(x[4] == 105 for x in b + c) and [x[7] for x in b] == [0x8800C6, 0xEE0086]
+    assert b[0][6] == 0                                               # the mask, then the ink one row lower
+    assert c[0][0] == b[0][0] and c[0][2:6] == b[0][2:6] and c[1] == b[1][:1] + (c[0][1],) + b[1][2:]
+    pair = calc_plan(o, display="", line_c="12")[1:]         # the base, then the two glyphs
+    assert len(pair) == 4 and pair[:2] == c                  # the first glyph, as above
+    for k in (0, 1):                                         # the second: one step right, and glyph 2
+        assert pair[2 + k][1:5] == c[k][1:5] and pair[2 + k][6:] == c[k][6:] and pair[2 + k][5] == 2 * c[k][5]
+    t["tape_dx"] = pair[2][0] - pair[0][0]
+    t["glyph_pitch"] = pair[1][5]                                     # glyph '1' is column pitch * 1
+    columns = calc_plan(o, display="", line_c="0123456789.+-*/=%")[1:]
+    assert len(columns) == 34
+    assert [x[5] for x in columns[1::2]] == [t["glyph_pitch"] * k for k in range(17)]
+    assert [x[7] for x in columns] == [0x8800C6, 0xEE0086] * 17 and [x[6] for x in columns] == [0, pair[1][6]] * 17
+    t.update(tape_x=b[0][0], tape_y=b[0][1], tape_dy=c[0][1] - b[0][1], glyph_w=b[0][2], glyph_h=b[0][3], glyph_dy=b[1][6])
+    return t
+
+
+def calc_states(v):
+    """(display, line b, line c, M mark, E mark, digits shown) whose paint plan is recorded."""
+    digits, fit = CALC_DIGITS[v], CALC_TAPE_CHARS[v]
+    states = []
+    for k in range(10):                                               # every digit in every place
+        states.append(("".join(str((k + j) % 10) for j in range(digits)), "", "", 0, 0xFF, 1))
+    for i in range(digits):
+        for c in ".-E":
+            text = ["1"] * digits
+            text[i] = c
+            states.append(("".join(text), "", "", 0, 0xFF, 1))
+    states += [(c, "", "", 0, 0xFF, 1) for c in ".-E"]
+    for flag_m in (0, 1):
+        for flag_e in (0xFF, 0, 1):
+            states.append(("123456789"[:digits], "12+34=", "56*78%", flag_m, flag_e, 1))
+    glyphs = "0123456789.+-*/=%"
+    for n in range(1, len(glyphs) + 1):
+        head, tail = glyphs[:n], glyphs[n:]
+        if len(head) <= fit:
+            states.append(("", head, tail[:fit], 0, 0xFF, 1))         # every glyph, in both lines ...
+            states.append(("", tail[:fit], head, 0, 0xFF, 1))         # ... at either end of the panel
+    return states
+
+
+def calc_frame_lines():
+    """-> lines: layout, keys, keyboard map and paint plans of the ORIGINAL calculators."""
+    lines, keyboard = [], None
+    template_order = ("digit_x", "digit_dx", "digit_y", "digit_w", "digit_h", "sheet_x", "sheet_dx", "digit_row",
+                      "point_y", "minus_y", "mark_x", "mark_m_y", "mark_e_y", "mark_m_sx", "mark_e_sx", "mark_size",
+                      "tape_x", "tape_y", "tape_dx", "tape_dy", "glyph_w", "glyph_h", "glyph_dy", "glyph_pitch")
+    for v in (1, 2):
+        o = CalculatorOracle(v)
+        w, h = o.SIZE[v]
+        order, buttons = o.order(), o.buttons()
+        assert len(order) == 24 and sorted(order) == sorted(list(CALC_TOKENS) + [130]) and list(buttons) == order
+        # the start-up picture: the face as WM_CREATE leaves it, a second before the keys answer
+        splash = calc_blit_text(calc_plan(o, display="0", show=0))
+        assert splash == "0,0,%d,%d,109,0,0,cc0020" % (w, h), splash
+        for ctl in order:                 # while the start-up picture is up no key looks pressed: a key's face ...
+            for selected in (False, True):
+                face = calc_fields(o.draw_item(ctl, selected)[0])
+                want = (0, 0) + buttons[ctl][2:] + ((103, 0, 15 if v == 1 else 10) if ctl == 130 and selected else
+                                                    (103, 0, 0) if ctl == 130 else (109,) + buttons[ctl][:2]) + (0xCC0020,)
+                assert face == want, (v, ctl, selected, face)
+        o.power_on()
+        for ctl in order:                 # ... comes from it (EXIT's from the exit sheet, as always); afterwards ...
+            rect = buttons[ctl]
+            released, pressed = calc_fields(o.draw_item(ctl, False)[0]), calc_fields(o.draw_item(ctl, True)[0])
+            assert len(o.draw_item(ctl, False)) == len(o.draw_item(ctl, True)) == 1
+            # ... released, and of the pressed sheet when pressed - except EXIT: the exit sheet, released at
+            # (0, 0) and pressed at (0, 15 / 10)
+            want_released = (0, 0) + rect[2:] + ((103, 0, 0) if ctl == 130 else (101, rect[0], rect[1])) + (0xCC0020,)
+            want_pressed = (0, 0) + rect[2:] + ((103, 0, 15 if v == 1 else 10) if ctl == 130 else (102, rect[0], rect[1])) + (0xCC0020,)
+            assert released == want_released and pressed == want_pressed, (v, ctl, released, pressed)
+            lines.append("K %d %d %d %d %d %d" % ((v, ctl) + rect))
+        t = calc_template(o)
+        lines.insert(len(lines) - 24, "T %d %d %d %d %d %d %s" % (
+            (v, w, h, CALC_DIGITS[v], CALC_TAPE_CHARS[v], 15 if v == 1 else 10) + (" ".join(str(t[k]) for k in template_order),)))
+        rows = []                                                     # the keyboard, with and without Shift / Ctrl
+        for vk in range(0x08, 0x100):
+            for shift, control in ((False, False), (True, False), (False, True)):
+                key = o.key(vk, shift, control)
+                if key is not None:
+                    assert key in CALC_TOKENS, (vk, key)
+                    rows.append((vk, int(shift), int(control), key))
+        assert keyboard is None or rows == keyboard, "the two originals' keyboards differ"
+        keyboard = rows
+        inside = [o.hit_test(x, y) for x, y in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (w // 2, h // 2))]
+        outside = [o.hit_test(x, y) for x, y in ((-1, 0), (0, -1), (w, 0), (0, h), (w + 50, h + 50))]
+        assert inside == [2] * 5 and outside == [-1] * 5, (v, inside, outside)    # dragged by everywhere: the keys were child windows
+        lines.append("H %d %d %d" % (v, w, h))
+        lines.append("P %d 0 _ _ 0 255 0 %s" % (v, splash))
+        for display, b, c, flag_m, flag_e, show in calc_states(v):
+            lines.append("P %d %s %s %s %d %d %d %s" % (
+                v, display or "_", b or "_", c or "_", flag_m, flag_e, show,
+                calc_blit_text(calc_plan(o, display=display, line_b=b, line_c=c, flag_m=flag_m, flag_e=flag_e, show=show))))
+    return ["D %d %d %d %d" % row for row in keyboard] + lines
+
+
+def write_calculator_frames():
+    write("calculator_frames.txt", [
+        "Golden vectors of the original CALCULATOR<n>.EXE, recorded through tools/emu.py (its window procedure",
+        "interpreted by Unicorn over a handle-level GDI model).",
+        "T v w h digits tape_chars exit_pressed_y then the paint's constants: digit_x digit_dx digit_y digit_w",
+        "    digit_h sheet_x sheet_dx digit_row point_y minus_y mark_x mark_m_y mark_e_y mark_m_sx mark_e_sx",
+        "    mark_size tape_x tape_y tape_dx tape_dy glyph_w glyph_h glyph_dy glyph_pitch",
+        "        the window is the body bitmap; the display holds `digits` characters, a tape line `tape_chars`;",
+        "        character i of the display from the right is drawn at (digit_x - i*digit_dx, digit_y),",
+        "        digit_w x digit_h, read at (sheet_x - i*sheet_dx, row): digit d in row d*digit_row, the point",
+        "        in point_y, the minus in minus_y (whose last column holds the E); the M and E marks are",
+        "        mark_size square at (mark_x, mark_m_y / mark_e_y), read from the point row; a tape line's",
+        "        character i is at (tape_x + i*tape_dx, tape_y for b / + tape_dy for c), glyph_w x glyph_h, read",
+        "        from the glyph sheet at column glyph_pitch*(digit, or 10 '.' 11 '+' 12 '-' 13 '*' 14 '/' 15 '='",
+        "        16 '%'): row 0 with SRCAND, then row glyph_dy with SRCPAINT",
+        "K v id x y w h           the 24 keys in the originals' order; every key's face is its own rectangle of",
+        "                        the body (101) released and of 102 pressed, except EXIT (130): the exit sheet",
+        "                        (103), released at (0, 0) and pressed at (0, exit_pressed_y).  While the",
+        "                        start-up picture is up every other key shows its rectangle of that picture (109),",
+        "                        pressed or not (the keys do not answer then).",
+        "D vk shift ctrl id       the key the original clicks for a virtual key (both originals agree)",
+        "H v w h                  hit test: dragged by everywhere inside, nothing outside",
+        "P v display line_b line_c flag_m flag_e show blits   WM_PAINT plan for that state (_ = an empty string;",
+        "        flag_e 255 = the E mark is off; show 0 = the start-up picture is still up and nothing else is",
+        "        drawn); blit = x,y,w,h,bmp,sx,sy,rop in the original's order, without the final present",
+        "The states are written straight into the original's globals: what its own keys lead to is a subset.",
+        "A tape line no longer than the panel's is recorded - the original drew a longer one off the panel,",
+        "the remake shows its end.",
+    ], calc_frame_lines())
+
+
+# The remake's arithmetic, as a specification in exact arithmetic (fractions) that the C++ decimal
+# code is checked against.  The originals' own sums are not a reference: they truncated (2 / 3 came
+# out as 0.6666666), failed on some negative results (0 - 0.5 showed E), took 5 + 3 % as 5.03 and
+# 50 % as 0, and 5 M+ kept 0.
+
+CALC_START, CALC_ENTERING, CALC_AFTER_OPERATOR, CALC_AFTER_RESULT, CALC_AFTER_MEMORY = range(5)
+
+
+def pow10(n):
+    """10^n as an exact fraction (n may be negative)."""
+    return Fraction(10) ** n
+
+
+def leading_power(a):
+    """Power of ten of the leading digit of a positive fraction."""
+    top = 0
+    while a >= 10 ** (top + 1):
+        top += 1
+    while a < 10 ** top:
+        top -= 1
+    return top
+
+
+def floor_half_up(x):
+    """x rounded half up to an integer (x >= 0)."""
+    whole = x.numerator // x.denominator
+    return whole + 1 if (x - whole) * 2 >= 1 else whole
+
+
+def round_significant(v, digits):
+    """v rounded half up to `digits` significant digits."""
+    if v == 0:
+        return Fraction(0)
+    sign, a = (-1, -v) if v < 0 else (1, v)
+    places = digits - 1 - leading_power(a)
+    return Fraction(sign * floor_half_up(a * pow10(places)), pow10(places))
+
+
+def calc_text(v, width):
+    """The value in at most `width` characters, rounded half up to what fits (the leading "0." of a
+    number below one takes two of them); None when it does not fit."""
+    if v == 0:
+        return "0"
+    budget = width - (1 if v < 0 else 0)
+    a = -v if v < 0 else v
+    top = leading_power(a)
+    if top + 1 > budget:
+        return None
+    places = max(0, budget - 2 - (top if top > 0 else 0))
+    scaled = floor_half_up(a * 10 ** places)                 # the value in units of 10^-places
+    if scaled == 0:
+        return "0"
+    digits = str(scaled)
+    if len(digits) - places > budget:                        # rounding carried into a digit too many
+        return None
+    if places:
+        if len(digits) <= places:
+            digits = "0" * (places - len(digits) + 1) + digits
+        text = (digits[:-places] + "." + digits[-places:]).rstrip("0").rstrip(".")
+    else:
+        text = digits
+    return ("-" if v < 0 else "") + text
+
+
+class RefCalc:
+    """The remake's key semantics over exact fractions: the same rules calculator::Calc implements."""
+
+    def __init__(self, width):
+        self.width = width
+        self.memory = Fraction(0)
+        self.mark_m = False
+        self.all_clear()
+
+    def all_clear(self):
+        self.expr = self.result = self.operand = Fraction(0)
+        self.entry, self.display, self.line_b, self.line_c = "0", "0", "", ""
+        self.op = None
+        self.pending = self.point = self.error = self.mark_e = False
+        self.mode = CALC_START
+
+    def value(self):
+        return Fraction(self.entry)
+
+    def new_line(self):
+        self.line_c, self.expr, self.entry = "", Fraction(0), "0"
+        self.op = None
+        self.pending = self.point = False
+
+    def rotate(self):
+        self.line_b, self.line_c = self.line_c, ""
+
+    def fail(self):
+        self.error = self.mark_e = True
+        self.display, self.entry = "E", "0"
+        self.point = False
+        self.mode = CALC_AFTER_RESULT
+
+    def apply(self, a, b, op):
+        if op == "+":
+            r = a + b
+        elif op == "-":
+            r = a - b
+        elif op == "*":
+            r = a * b
+        elif b == 0:
+            return None
+        else:
+            r = a / b
+        return round_significant(r, CALC_PRECISION)
+
+    def show(self, value):
+        self.result = value
+        text = calc_text(value, self.width)
+        if text is None:
+            self.fail()
+            return False
+        self.display = text
+        return True
+
+    def press(self, key):
+        if key == "AC":
+            self.all_clear()
+            return
+        if self.error:
+            return
+        if key.isdigit():
+            if self.mode in (CALC_AFTER_RESULT, CALC_AFTER_MEMORY):
+                self.new_line()
+            if self.entry == "0":
+                self.entry = key
+            elif len(self.entry) < self.width:
+                self.entry += key
+            else:
+                return
+            self.line_c += key
+            self.display = self.entry
+            self.mode = CALC_ENTERING
+        elif key == ".":
+            if self.mode in (CALC_AFTER_RESULT, CALC_AFTER_MEMORY):
+                self.new_line()
+            if self.point:
+                return
+            if self.entry == "0" and (not self.line_c or not self.line_c[-1].isdigit()):
+                self.line_c += "0"
+            self.entry += "."
+            self.line_c += "."
+            self.point = True
+            self.display = self.entry
+            self.mode = CALC_ENTERING
+        elif key in "+-*/":
+            if self.pending and self.mode in (CALC_ENTERING, CALC_AFTER_MEMORY):
+                r = self.apply(self.expr, self.value(), self.op)
+                if r is None:
+                    self.line_c += key
+                    self.fail()
+                    return
+                self.expr = r
+            elif self.mode == CALC_AFTER_RESULT:
+                self.expr = self.result
+            elif self.mode in (CALC_ENTERING, CALC_AFTER_MEMORY):
+                self.expr = self.value()
+            elif self.mode == CALC_START:
+                self.expr = Fraction(0)
+            self.line_c += key
+            self.op, self.pending, self.point, self.entry = key, True, False, "0"
+            self.mode = CALC_AFTER_OPERATOR
+        elif key == "=":
+            if self.mode == CALC_AFTER_RESULT:
+                if not self.pending:
+                    return
+                a, b = self.result, self.operand
+            elif self.mode == CALC_AFTER_OPERATOR:
+                a = b = self.expr
+            elif self.mode in (CALC_ENTERING, CALC_AFTER_MEMORY):
+                if not self.pending:
+                    return
+                a, b = self.expr, self.value()
+            else:
+                if not self.pending:
+                    return
+                a, b = self.expr, Fraction(0)
+            self.operand = b
+            self.line_c += "="
+            self.rotate()
+            r = self.apply(a, b, self.op)
+            if r is None:
+                self.fail()
+                return
+            self.show(r)
+            self.point = False
+            self.mode = CALC_AFTER_RESULT
+        elif key == "%":
+            if self.mode not in (CALC_ENTERING, CALC_AFTER_MEMORY):
+                return
+            v = self.value()
+            if self.pending and self.op in "+-":             # 200 + 10 % -> 200 + 20
+                v = round_significant(self.expr * v, CALC_PRECISION)
+            v = round_significant(v / 100, CALC_PRECISION)
+            self.line_c += "%"
+            self.rotate()
+            r = self.apply(self.expr, v, self.op) if self.pending else v
+            if r is None:
+                self.fail()
+                return
+            self.operand = v
+            self.show(r)
+            self.point = False
+            self.mode = CALC_AFTER_RESULT
+        elif key in ("M+", "M-"):
+            if self.mode in (CALC_ENTERING, CALC_AFTER_MEMORY):
+                if self.pending:
+                    v = self.apply(self.expr, self.value(), self.op)
+                    if v is None:
+                        self.fail()
+                        return
+                else:
+                    v = self.value()
+            elif self.mode == CALC_AFTER_OPERATOR:
+                v = self.expr
+            elif self.mode == CALC_AFTER_RESULT:
+                v = self.result
+            else:
+                v = Fraction(0)
+            self.memory = round_significant(self.memory - v if key == "M-" else self.memory + v, CALC_PRECISION)
+            if calc_text(self.memory, self.width) is None:  # more than the display could ever recall
+                self.fail()
+                return
+            self.mark_m = self.memory != 0
+            self.mode = CALC_AFTER_MEMORY
+        elif key == "MR":
+            text = calc_text(self.memory, self.width)
+            if text is None:
+                self.fail()
+                return
+            self.entry = self.display = text
+            self.point = "." in text
+            self.rotate()
+            self.mode = CALC_AFTER_MEMORY
+        elif key == "MC":
+            self.memory, self.mark_m = Fraction(0), False
+            self.rotate()
+        elif key == "C":
+            if self.error:
+                self.all_clear()
+            else:
+                self.entry = self.display = "0"
+                self.point = False
+                self.mode = CALC_START
+                self.rotate()
+        else:
+            raise AssertionError("no such key: %r" % key)
+
+    def state(self):
+        return (self.display, self.line_b, self.line_c, int(self.mark_m), int(self.mark_e))
+
+
+# Sequences that reach every rule, comma separated (the form the vectors use).
+CALC_CURATED = [
+    # the memory keys, in every mode
+    "5,M+", "5,M+,M+", "5,M-,3,M-", "5,+,3,M+", "5,+,M+", "5,=,M+", "5,M+,MR", "5,M+,MC,MR", "5,+,3,M-,MR", "5,MR,=",
+    "5,+,MR,=", "MR,5,+,=", "5,M+,*,3,=", "5,M+,3,=", "5,M+,3,M+", "5,MR,M+", "5,M+,M+,MR,=", "5,+,MR,*,2,=", "5,+,3,=,M+,=",
+    "5,+,3,M+,=", "123456789,M+,999999999,MR", "5,M+,C,C", "5,M+,AC,MR",
+    # '=' again repeats
+    "5,+,3,=,=", "5,+,3,=,=,=", "9,*,9,=,=", "7,/,2,=,=", "2,+,3,=,*,4,=,=", "1,/,3,=,=", "5,+,3,=,M+,=", "200,-,10,%,=,=",
+    # division, rounded
+    "1,/,3,=", "2,/,3,=", "10,/,4,=", "7,/,2,=", "8,/,2,=", "100,/,7,=", "1,/,7,=", "123456789,/,999999999,=", "0.1,/,3,=",
+    "22,/,7,=",
+    # errors
+    "1,/,0,=", "1,/,0,=,5,+,3,=", "1,/,0,=,C,5,+,3,=", "1,/,0,=,AC", "5,/,0,=", "5,/,0,+,C,3,=", "0,/,0,=", "5,/,0,=,M+",
+    "1,/,0,=,MR", "5,/,0,M+", "999999999,+,1,=", "999999999,*,2,=", "123456789,*,9,=", "999999999.5,=", "999999999.4,=",
+    "9999999999", "5,+,999999999,=", "99999999.95,=", "99999999.9,=", "999999999,M+,M+,M+,MR",
+    # negative results
+    "0,-,5,=", "3,-,5,=", "1,-,2.5,=", "0.1,-,0.5,=", "5,-,10,=", "1,-,1000,=", "0,-,999999999,=", "0,-,123456789,=",
+    "0,-,0.0000001,=", "5,-,5,=", "1,-,2,=,=",
+    # percentages
+    "50,%", "5,+,3,%", "200,-,10,%", "200,*,10,%", "200,/,10,%", "6,%,=", "5,+,3,%,+,4,=", "5,+,3,%,C,4,=", "=,%", "5,+,%",
+    "5,+,3,MC,%", "0.5,%", "12345678,%", "123456789,%", "5,+,3,%,M+",
+    # operators and the clear keys
+    "5,+,=", "5,+,-,=", "5,+,*,=", "5,/,=", "5,=,=", "=,5", "+,5,=", "AC,5,=", "5,C,+,3,=", "5,+,3,C,4,=", "5,+,3,C,=,4,=",
+    "5,+,3,AC,7,=", "5,+,3,=,C,4,+,1,=", "5,+,3,=,+,4,=", "5,+,3,=,*,4,=", "5,+,3,=,/,2,=", "5,+,3,=,M+,MC", "5,C,C",
+    "5,C,.,5,=", "5,+,3,C,.,5,=", "5,+,C,=", "5,+,C,5,=", "C", "AC", "=", "%", "M-", "5,MC", "5,C", "MR", "MC", "5,MC,C",
+    "5,+,MC,=", "5,+,3,M+,MC", "5,+,3,MC,M+",
+    # the point and the entry's length
+    ".,5,+,1,=", ".", ".,.,5", "5,.,.", "0,0,0,5", "1,2,3,4,5,6,7,8,9,0,1,2,3,=", "12345678.,9,=",
+    "0.,1,2,3,4,5,6,7,8,9,=", "0.,0,0,0,0,0,0,1,2,3,=", "5,.,5,.,5", "1234567.,8,9,=", "0.,0,0,0,0,0,0,0,5,=",
+    "99999999.", ".,9,9,9,9,9,9,9,9,9", "0.,9,9,9,9,9,9,9,9,9", "1234.,5,6,7,8,*,1,0,0,0,=",
+    # small and long chains
+    "1,0,0,0,0,0,0,0,0,/,3,=", "1,/,3,0,0,0,0,0,0,0,0,=", "0.,0,0,0,0,0,0,1,*,0.,0,0,0,0,0,0,1,=", "0.1,+,0.2,=",
+    "0.1,+,0.2,=,+,0.3,=", "1,/,3,*,3,=", "2,/,3,*,3,=", "1,/,7,*,7,=", "9999999,+,9999999,-,9999999,=",
+    "123456789,-,123456788,=", "0.00000001,+,0.00000001,=",
+]
+
+CALC_NAMED = ("AC", "M+", "M-", "MR", "MC")
+
+
+def calc_expand(seq):
+    """A sequence's comma separated tokens as single keys: '200,-,10,%,M+' -> 2 0 0 - 1 0 % M+."""
+    out = []
+    for token in seq.split(","):
+        out.extend([token] if token in CALC_NAMED else list(token))
+    return out
+
+
+def calc_key_lines():
+    """-> lines 'S w keys display line_b line_c m e': the state after every key of every sequence, for
+    the curated sequences and a seeded mass of random ones, at both display widths."""
+    rng = random.Random(20261209)
+    alphabet = [str(d) for d in range(10)] * 5 + ["+", "-", "*", "/"] + ["="] * 2 + ["AC", "C", "M+", "M-", "MR", "MC", ".", "%"]
+    sequences = list(CALC_CURATED)
+    for _ in range(700):
+        sequences.append(",".join(rng.choice(alphabet) for _ in range(rng.randrange(1, 13))))
+    lines = []
+    for width in (9, 5):
+        for seq in sequences:
+            keys = calc_expand(seq)
+            assert keys and all(len(k) == 1 or k in CALC_NAMED for k in keys), seq
+            calc = RefCalc(width)
+            for n, key in enumerate(keys):
+                calc.press(key)
+                display, b, c, m, e = calc.state()
+                lines.append("S %d %s %s %s %s %d %d" % (width, ",".join(keys[:n + 1]), display, b or "_", c or "_", m, e))
+    return lines
+
+
+def calc_text_lines():
+    """-> lines 'F w mantissa exponent text': random values, ties, and the edges of what fits."""
+    rng = random.Random(4096)
+    lines = []
+    for width in (9, 5):
+        cases = []
+        for _ in range(900):
+            digits = rng.randrange(1, 19)
+            mantissa = rng.randrange(10 ** (digits - 1), 10 ** digits) if rng.random() < 0.9 else 0
+            cases.append((mantissa, rng.randrange(-30, 16)))
+        for m in (1, 5, 9, 10, 49, 50, 51, 95, 99, 100, 499, 500, 501, 950, 999, 1000, 999999, 1000000, 9999994, 9999995,
+                  9999996, 49999999, 50000000, 99999999, 100000000, 999999994, 999999995, 999999999, 1000000000):
+            for e in range(-20, 13):
+                cases.append((m, e))
+                cases.append((-m, e))
+        for mantissa, exponent in cases:
+            text = calc_text(Fraction(mantissa) * pow10(exponent), width)
+            lines.append("F %d %d %d %s" % (width, mantissa, exponent, "E" if text is None else text))
+    return lines
+
+
+def write_calculator_keys():
+    write("calculator_keys.txt", [
+        "Golden vectors of the remake's arithmetic (src/accessories/calculator_model.cpp) against its",
+        "specification in exact fractions (RefCalc in tools/golden_vectors.py).  The ORIGINAL calculators",
+        "are no reference here: they truncated every quotient (2 / 3 = 0.6666666), showed E for some",
+        "negative results (0 - 0.5), took 5 + 3 % as 5.03 and 50 % as 0, and 5 M+ kept 0.",
+        "S w keys display line_b line_c m e   after the keys (comma separated) at display width w: what the",
+        "    display and the two tape lines show (_ = empty) and whether the M and E marks are lit; the lines",
+        "    of one sequence follow each other, each one key longer",
+        "F w mantissa exponent text           mantissa * 10^exponent in at most w characters (E = it does not fit)",
+        "Between operations sixteen significant digits are kept; results are rounded half up to what fits.",
+        "Keys: 0-9 . + - * / = AC C M+ M- MR MC.",
+    ], calc_key_lines() + calc_text_lines())
+
+
 def main():
     crosscheck()
     wanted = sys.argv[1:]
@@ -423,6 +966,9 @@ def main():
         write_digital()
     if not wanted or "calendar" in wanted:
         write_calendar()
+    if not wanted or "calculator" in wanted:
+        write_calculator_frames()
+        write_calculator_keys()
 
 
 if __name__ == "__main__":

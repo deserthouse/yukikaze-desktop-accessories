@@ -123,8 +123,22 @@ def test_memo_store():
     return ("PASS" if rc == 0 else "FAIL"), out
 
 
+def test_golden_calculator():
+    """The calculators against the vectors recorded from CALCULATOR1-2 (layout, keys, keyboard map,
+    paint plans) and against the arithmetic specification (tools/golden_vectors.py RefCalc)."""
+    bin_dir, inc_dir, env = toolchain_env()
+    built = console_exe(bin_dir, env, "calculator_golden_runner",
+                        ["tests/calculator_golden_runner.cpp", "src/accessories/calculator_model.cpp"])
+    if isinstance(built, tuple):
+        return "FAIL", built[1]
+    rc, out = run([str(built), str(ROOT / "tests" / "golden" / "calculator_frames.txt"),
+                   str(ROOT / "tests" / "golden" / "calculator_keys.txt")], env)
+    return ("PASS" if rc == 0 else "FAIL"), out
+
+
 TESTS = [("emu.selftest", test_emu_selftest), ("golden.analog_hands", test_golden_analog),
          ("golden.digital_frames", test_golden_digital), ("golden.calendar", test_golden_calendar),
+         ("golden.calculator", test_golden_calculator),
          ("memo.store", test_memo_store),
          ("i18n.detect", test_i18n_detect)]
 
