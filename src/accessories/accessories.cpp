@@ -3,6 +3,7 @@
 #include "calendar.h"
 #include "calculator.h"
 #include "digital.h"
+#include "launcher.h"
 #include "mailcheck.h"
 #include "mascot.h"
 #include "photostand.h"
@@ -17,6 +18,7 @@ struct Entry {
     i18n::StrId title;
 };
 
+app::SpriteWindow* launcher() { return new Launcher; }
 app::SpriteWindow* analog0() { return new AnalogClock(0); }
 app::SpriteWindow* analog1() { return new AnalogClock(1); }
 app::SpriteWindow* analog2() { return new AnalogClock(2); }
@@ -35,6 +37,7 @@ app::SpriteWindow* mascot() { return new Mascot; }
 app::SpriteWindow* mailcheck() { return new MailCheck; }
 
 const Entry kEntries[] = {
+    { L"launcher", launcher, i18n::S_title_launcher },
     { L"analog0", analog0, i18n::S_title_analog },
     { L"analog1", analog1, i18n::S_title_analog },
     { L"analog2", analog2, i18n::S_title_analog },

@@ -4357,6 +4357,941 @@ def mail_flow_legacy(ja, fail, kept):
         shutil.rmtree(folder, ignore_errors=True)     # this test's scratch, nothing else
 
 
+# ------------------------------------------------------------------ launcher
+WM_DISPLAYCHANGE, TRAY_MESSAGE = 0x007E, 0x8001       # app::kTrayMessage is WM_APP + 1
+HTTRANSPARENT, HTCLIENT, HTCAPTION = -1, 1, 2
+LAUNCH_FILE = ROOT / "tests" / "golden" / "launcher_frames.txt"
+LAUNCH_ACCESSORIES = ("analog", "digital", "calendar", "calculator", "mailcheck", "mascot", "photostand", "wallpaper",
+                      "sliding", "rounding")           # how launcher_model names the ten kinds
+LAUNCH_LABELS = ("analog", "digital", "calendar", "calculator", "mailcheck", "mascot", "photostand", "wallpaper", "slide",
+                 "round")                             # ... and the strings' keys accessory.<label>
+LAUNCH_SIZES = ("common.extra_large", "common.large", "common.medium", "common.small")
+LAUNCH_CHILD_MS = 6000                                # how long an accessory a test run starts lives
+LAUNCH_LINE = re.compile(r"launcher: held=(-?\d+) types=([\d,-]+)$")
+LAUNCH_TOOLTIP = re.compile(r"launcher: tooltip (\d+) rect=(-?\d+),(-?\d+),(-?\d+),(-?\d+) text=(.*) \((added|not added)\)$")
+LAUNCH_CLICK = re.compile(r"launcher: click button=(\d+) type=(-?\d+) accessory=(\S+) original=(\S*) in (\S*)$")
+LAUNCH_NOTHING = re.compile(r"launcher: click button=(\d+) type=(-?\d+) -> nothing")
+LAUNCH_COMMAND = re.compile(r"launcher: command (.*)$")
+LAUNCH_STARTED = re.compile(r"launcher: started pid=(\d+) accessory=(\S+)$")
+LAUNCH_MISSING = re.compile(r"launcher: not in the archive button=(\d+)$")
+LAUNCH_MESSAGE = re.compile(r"launcher: message icon=(\w+) text=(.*)$")
+LAUNCH_SELECT = re.compile(r"launcher: select button=(\d+) entry=(\d+) type=(\d+)$")
+LAUNCH_RECT = r"(-?\d+),(-?\d+),(-?\d+),(-?\d+)"
+LAUNCH_DRAG = re.compile(r"launcher: drag from=" + LAUNCH_RECT + " to=" + LAUNCH_RECT + " bounds=" + LAUNCH_RECT + "$")
+LAUNCH_DISPLAY = re.compile(r"launcher: display change from=" + LAUNCH_RECT + " to=" + LAUNCH_RECT + " bounds=" + LAUNCH_RECT + "$")
+LAUNCH_TRAY = re.compile(r"launcher: tray event=(\d+) raised$")
+LAUNCH_POPUP = re.compile(r"popup menu built: (\d+) items")
+LAUNCH_DRAGS = re.compile(r"launcher: drags asked: (\d+)$")
+_launch_oracle = None
+_ti(user32.ClientToScreen, wt.HWND, ctypes.POINTER(RECT))   # (a POINT is laid out as the first two LONGs of a RECT)
+_ti(kernel32.OpenProcess, wt.DWORD, wt.BOOL, wt.DWORD)
+kernel32.OpenProcess.restype = wt.HANDLE
+_ti(kernel32.WaitForSingleObject, wt.HANDLE, wt.DWORD)
+_ti(kernel32.TerminateProcess, wt.HANDLE, wt.UINT)
+_ti(user32.SetWindowPos, wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT)
+_ti(user32.MonitorFromRect, ctypes.POINTER(RECT), wt.DWORD)
+user32.MonitorFromRect.restype = wt.HANDLE
+_ti(kernel32.GetExitCodeProcess, wt.HANDLE, ctypes.POINTER(wt.DWORD))
+
+
+def launch_vectors():
+    """tests/golden/launcher_frames.txt as one dict: size (w, h), buttons [(x, y, w, h, id)], defaults, hits
+    [(x, y, r)], menus {button: (first entry, how many entries)}, launches [(button, type, file, folder)],
+    places [(x, y, desktop x, desktop y, screen w, screen h, px, py)] - None where the vectors say that
+    an ini key is not there - and drags [(l, t, r, b, screen w, screen h, l', t', r', b')]: the rectangle
+    the original leaves a dragged launcher at."""
+    out = dict(size=None, buttons=[None] * 10, defaults=[None] * 10, hits=[], first={}, launches=[], places=[],
+               commands=[], drags=[])
+    for line in LAUNCH_FILE.read_text(encoding="ascii").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        t = line.split()
+        if t[0] == "T":
+            out["size"] = (int(t[1]), int(t[2]))
+        elif t[0] == "B":
+            out["buttons"][int(t[1])] = tuple(int(v) for v in t[2:7])
+        elif t[0] == "Y":
+            out["defaults"][int(t[1])] = int(t[2])
+        elif t[0] == "C":
+            out["commands"].append((int(t[1]), int(t[2]), int(t[3])))
+        elif t[0] == "H":
+            out["hits"].append((int(t[1]), int(t[2]), int(t[3])))
+        elif t[0] == "R":
+            button, first = int(t[1]), int(t[3]) - int(t[2])       # the entry checked is the first + the variant
+            assert out["first"].get(button, first) == first
+            out["first"][button] = first
+        elif t[0] == "L":
+            out["launches"].append((int(t[1]), int(t[2]), None if t[3] == "-" else t[3], None if t[4] == "-" else t[4]))
+        elif t[0] == "W":
+            out["drags"].append(tuple(int(v) for v in t[1:7]) + tuple(int(v) for v in t[8:]))
+        elif t[0] == "O":
+            left, right = line.split(" = ")
+            out["places"].append(tuple(None if v == "-" else int(v) for v in left.split()[1:])
+                                 + tuple(int(v) for v in right.split()))
+    out["menus"] = {button: (first, sum(1 for b, ty, f, _d in out["launches"] if b == button and f is not None and 0 <= ty < 4))
+                    for button, first in out["first"].items()}
+    # an entry selects a variant where the variant kept is its own number and that is one of the kind's
+    # (one kept at 2 may be the entry's own doing or the variant it already had)
+    out["selects"] = {(button, menu_id) for button, menu_id, after in out["commands"]
+                      if button in out["menus"] and menu_id - out["first"][button] == after < out["menus"][button][1]}
+    assert out["size"] and all(out["buttons"]) and all(v is not None for v in out["defaults"]) and len(out["first"]) == 5
+    assert len(out["commands"]) == 50 and len(out["launches"]) == 70 and len(out["drags"]) == 1886
+    return out
+
+
+def launch_hit_expectation(v, x, y):
+    """What a pixel of the launcher answers to the hit test: HTCLIENT on a button (a child window of the
+    original's), HTCAPTION on the rest of its face, HTTRANSPARENT outside - from the vectors' rectangles."""
+    for bx, by, bw, bh, _id in v["buttons"]:
+        if bx <= x < bx + bw and by <= y < by + bh:
+            return HTCLIENT
+    w, h = v["size"]
+    return HTCAPTION if 0 <= x < w and 0 <= y < h else HTTRANSPARENT
+
+
+def launch_scale(scale):
+    """(numerator, denominator) of a scale the app is started with."""
+    return {"1": (1, 1), "1.5": (3, 2), "2": (2, 1)}[str(scale)]
+
+
+def launch_sized(rect, scale):
+    """A logical rectangle (x, y, w, h) as the app scales it: its edges, each through MulDiv."""
+    num, den = launch_scale(scale)
+    x, y, w, h = rect
+    return muldiv(x, num, den), muldiv(y, num, den), muldiv(x + w, num, den), muldiv(y + h, num, den)
+
+
+def launch_accessory(file):
+    """The remake's accessory for an original program of the vectors: its name without .exe, the two
+    puzzles' excepted (slide -> sliding, round -> rounding)."""
+    stem = file[:-4]
+    return {"slide": "sliding", "round": "rounding"}.get(stem, stem)
+
+
+def launch_oracle():
+    """The original LAUNCHER.EXE with its window procedure and its buttons' interpreted by tools/emu.py."""
+    global _launch_oracle
+    tools_path()
+    from emu import LauncherOracle
+    if _launch_oracle is None:
+        _launch_oracle = LauncherOracle()
+    return _launch_oracle
+
+
+def launch_reference(held=-1):
+    """The ORIGINAL's launcher with button `held` pressed (-1: none): its WM_PAINT and, over it, what each
+    of its ten buttons painted itself (WM_DRAWITEM - the one held asked with ODS_SELECTED and ODS_FOCUS
+    both, as a click left it) - run by the emulator, the blits applied to the exported bitmaps.
+    -> (w, h, rows of (b, g, r, a))."""
+    oracle = launch_oracle()
+    module = "launcher"
+    frame = [[c for c in row] for row in exported_bmp(module, 102)]
+    for b in oracle.message(0x000F):
+        blit_into(frame, module, b)
+    for button, (_id, x, y, _w, _h, _text) in enumerate(oracle.buttons()):
+        for b in oracle.draw_item(button, 0x11 if button == held else 0):
+            blit_into(frame, module, (x + b.x, y + b.y, b.w, b.h, b.bmp, b.sx, b.sy, b.rop))
+    return frame_rows(frame)
+
+
+def launch_states(path):
+    """The app's account of itself, one dict per composed frame, from its log."""
+    states = []
+    data = read_shared(path)
+    for line in (data.decode("utf-8-sig", "replace").split("\n")[:-1] if data else []):
+        m = LAUNCH_LINE.search(line.rstrip("\r"))
+        if m:
+            states.append({"held": int(m.group(1)), "types": [int(v) for v in m.group(2).split(",")]})
+    return states
+
+
+def process_gone(pid, timeout):
+    """Whether the process `pid` has ended within `timeout` seconds (or is gone already)."""
+    handle = kernel32.OpenProcess(0x00100000, False, pid)      # SYNCHRONIZE
+    if not handle:
+        return True
+    try:
+        return kernel32.WaitForSingleObject(handle, int(timeout * 1000)) == 0
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def process_end(pid):
+    """Ends the process `pid` where it still runs (one of the test's own)."""
+    handle = kernel32.OpenProcess(0x0001, False, pid)          # PROCESS_TERMINATE
+    if handle:
+        kernel32.TerminateProcess(handle, 0)
+        kernel32.CloseHandle(handle)
+
+
+class LaunchRun:
+    """One launcher on its own private desktop, driven through posted messages.
+
+    scale, lang, pos (None: wherever the launcher opens by its own rule), ini (a dict of [launcher] keys
+    written before it starts), extra (more switches).  The window is up and has logged its first account
+    of itself when this returns.  With the block over the accessories it started are waited for (they are
+    test runs), the process is ended and its scratch folder with it."""
+
+    def __init__(self, scale="1", lang="ja", pos=(100, 100), ini=None, extra=()):
+        self.folder = OUT / "launcher" / ("session_%d" % (time.time_ns() & 0x7FFFFFFF))
+        (self.folder / "settings").mkdir(parents=True, exist_ok=True)
+        self.ini_path = self.folder / "settings" / "yukikaze.ini"
+        for key, value in (ini or {}).items():
+            assert kernel32.WritePrivateProfileStringW("launcher", key, str(value), str(self.ini_path))
+        self.dump, self.log = self.folder / "frame.ykd", self.folder / "settings" / "log-launcher.txt"
+        self.scale, self.factor, self.lang = str(scale), float(scale), lang
+        args = ["--accessory", "launcher", "--scale", str(scale), "--settings-dir", "settings", "--lang", lang]
+        args += ["--pos", "%d,%d" % pos] if pos else []
+        self.app = App(args + list(extra) + ["--dump", str(self.dump)], cwd=self.folder)
+        try:
+            self.hwnd = self.app.wait_windows(1)[0]
+            self.frame, self.state = settled(self.dump, lambda: launch_states(self.log))
+            assert self.state is not None, "the launcher logged no account of itself"
+        except Exception:
+            self.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    def close(self):
+        for m in self.child_starts():
+            if not process_gone(int(m.group(1)), LAUNCH_CHILD_MS / 1000.0 + 3):
+                process_end(int(m.group(1)))
+        self.app.close()
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    # ---- what it says
+    def lines(self):
+        """Its log so far, whole lines only (the line being written has no newline yet)."""
+        data = read_shared(self.log)
+        return [line.rstrip("\r") for line in data.decode("utf-8-sig", "replace").split("\n")[:-1]] if data else []
+
+    def states(self):
+        return launch_states(self.log)
+
+    def wait_log(self, pattern, least=1, timeout=8.0):
+        """Waits until at least `least` lines of the log match `pattern`; -> [match]."""
+        deadline = time.time() + timeout
+        found = []
+        while True:
+            found = [m for m in (pattern.search(line) for line in self.lines()) if m]
+            if len(found) >= least or time.time() >= deadline:
+                break
+            time.sleep(0.005)
+        if len(found) < least:
+            raise RuntimeError("the launcher's log has %d line(s) like %s, wanted %d:\n%s" % (
+                len(found), pattern.pattern, least, "\n".join("  " + line[:170] for line in self.lines()[-14:])))
+        return found
+
+    def menus(self):
+        """[[(type, id, state, text)]] of every popup menu the app logged with --show menu, in order."""
+        menus, current = [], None
+        for line in self.lines():
+            if LAUNCH_POPUP.search(line):
+                current = []
+                menus.append(current)
+            else:
+                m = re.search(r"type=(0x[0-9a-fA-F]+) id=(\d+) state=(0x[0-9a-fA-F]+) text=\"(.*)\"", line)
+                if m and current is not None:
+                    current.append((int(m.group(1), 16), int(m.group(2)), int(m.group(3), 16), m.group(4)))
+        return menus
+
+    def tooltips(self):
+        """[(button, (left, top, right, bottom), text, added)] of the tooltips it made."""
+        return [(int(m.group(1)), tuple(int(m.group(k)) for k in range(2, 6)), m.group(6), m.group(7) == "added")
+                for m in self.wait_log(LAUNCH_TOOLTIP, 10)]
+
+    def child_starts(self):
+        """[match] of every start of an accessory it logged."""
+        return [m for m in (LAUNCH_STARTED.search(line) for line in self.lines()) if m]
+
+    def ini(self):
+        return ini_values(self.ini_path, "launcher")
+
+    # ---- what it is asked
+    def pack(self, x, y):
+        """A logical point of the face packed for a mouse message's lParam (client pixels)."""
+        return ((int(round(y * self.factor)) & 0xFFFF) << 16) | (int(round(x * self.factor)) & 0xFFFF)
+
+    def post(self, msg, x, y, wparam=0):
+        user32.PostMessageW(self.hwnd, msg, wparam, self.pack(x, y))
+
+    def centre(self, button):
+        """The middle of button `button`, logical pixels (the vectors' rectangles)."""
+        _id, x, y, w, h, _text = launch_oracle().buttons()[button]
+        return x + w / 2.0, y + h / 2.0
+
+    def settle(self, held):
+        """(frame, state) once button `held` is the one held (-1: none) and nothing new came for a moment."""
+        before = len(self.states())
+        return settled(self.dump, lambda: self.states(), lambda s: s["held"] == held, least=before + 1)
+
+    def click(self, button):
+        """The left button pressed on button `button` and let go on it; -> (frame, state) once it is let go."""
+        x, y = self.centre(button)
+        self.post(WM_LBUTTONDOWN, x, y, 1)
+        self.settle(button)
+        self.post(WM_LBUTTONUP, x, y)
+        return self.settle(-1)
+
+    def context(self, x, y):
+        """A right click at a logical point of the face: WM_CONTEXTMENU with the screen point; -> the menu
+        it opened, as logged with --show menu (None where none is logged in time)."""
+        before = len(self.menus())
+        rc = RECT()
+        rc.left, rc.top = int(round(x * self.factor)), int(round(y * self.factor))
+        user32.ClientToScreen(self.hwnd, ctypes.byref(rc))
+        user32.PostMessageW(self.hwnd, WM_CONTEXTMENU, self.hwnd, ((rc.top & 0xFFFF) << 16) | (rc.left & 0xFFFF))
+        deadline = time.time() + 3
+        while len(self.menus()) <= before and time.time() < deadline:
+            time.sleep(0.03)
+        return self.menus()[before] if len(self.menus()) > before else None
+
+    def command(self, menu_id):
+        user32.PostMessageW(self.hwnd, WM_COMMAND, menu_id, 0)
+
+    def rect(self):
+        rc = RECT()
+        user32.GetWindowRect(self.hwnd, ctypes.byref(rc))
+        return rc.left, rc.top, rc.right, rc.bottom
+
+    def wait_rect(self, want, timeout=1.0):
+        """Its rectangle once it is `want` - or wherever it is when `timeout` is over (the app logs what it
+        is about to do before it has done it)."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            got = self.rect()
+            if got == tuple(want):
+                return got
+            time.sleep(0.005)
+        return self.rect()
+
+    def move(self, left, top):
+        user32.SetWindowPos(self.hwnd, None, left, top, 0, 0, 0x0001 | 0x0004 | 0x0010)   # NOSIZE | NOZORDER | NOACTIVATE
+
+    def hit(self, x, y):
+        """WM_NCHITTEST at a client point (physical pixels); -> the app's answer, signed.  (A 32-bit process
+        fills the low half of the answer only: the rest of the slot is whatever was in it.)"""
+        rc = RECT()
+        rc.left, rc.top = x, y
+        user32.ClientToScreen(self.hwnd, ctypes.byref(rc))
+        result = ctypes.c_size_t()
+        user32.SendMessageTimeoutW(self.hwnd, 0x0084, 0, ((rc.top & 0xFFFF) << 16) | (rc.left & 0xFFFF), 2, 1000,
+                                   ctypes.byref(result))
+        low = result.value & 0xFFFFFFFF
+        return low - 0x100000000 if low > 0x7FFFFFFF else low
+
+    def display_change(self):
+        """WM_DISPLAYCHANGE, as the system sends it on a new resolution (lParam = 1920 x 1080); -> (from,
+        to, bounds) as the app logged them."""
+        before = len(self.wait_log(LAUNCH_DISPLAY, 0))
+        user32.PostMessageW(self.hwnd, WM_DISPLAYCHANGE, 32, (1080 << 16) | 1920)
+        m = self.wait_log(LAUNCH_DISPLAY, before + 1)[before]
+        return tuple(int(v) for v in m.groups()[:4]), tuple(int(v) for v in m.groups()[4:8]), tuple(
+            int(v) for v in m.groups()[8:])
+
+    # ---- its message box
+    def dialogs(self):
+        return [h for h in windows_of(self.app.desk, self.app.proc.pid) if describe(h)[0] == "#32770"]
+
+    def dialog(self, timeout=8.0):
+        """Waits for one of the app's dialog boxes; -> its window."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.dialogs():
+                return self.dialogs()[0]
+            time.sleep(0.03)
+        raise RuntimeError("no dialog box appeared")
+
+    def dialog_text(self, hwnd):
+        """What a dialog box says: its static controls' texts."""
+        out = []
+        user32.EnumChildWindows(hwnd, WNDENUMPROC(lambda h, _: (out.append(describe(h)) or True)), 0)
+        return " ".join(title for cls, title, _size in out if cls == "Static" and title)
+
+    def answer(self, hwnd, ctl_id=1):
+        """Ends a dialog box with the button `ctl_id`; -> whether it went."""
+        user32.PostMessageW(hwnd, WM_COMMAND, ctl_id, 0)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if not user32.IsWindow(hwnd):
+                return True
+            time.sleep(0.03)
+        return False
+
+
+def launch_menu_expectation(v, texts, types, button):
+    """The popup menu a right click on `button` opens, as the remake logs it: its kind's variants with the
+    radio mark on the one selected (the clocks: the four sizes; the others: large and small) - or, for a
+    button without a menu, the face's EXIT."""
+    if button in v["menus"]:
+        first, count = v["menus"][button]
+        names = LAUNCH_SIZES if count == 4 else (LAUNCH_SIZES[1], LAUNCH_SIZES[3])
+        return [(0x0200, first + k, 0x8 if k == types[button] else 0, texts[key]) for k, key in enumerate(names)]
+    return [(0x0000, 40001, 0, texts["common.exit"])]
+
+
+def launch_tooltips_expectation(v, lang, scale):
+    """The tooltips the launcher logs at a scale: one per button, over that button as the app scales it."""
+    texts = strings(lang)
+    return [(b, launch_sized((x, y, w, h), scale), texts["accessory." + LAUNCH_LABELS[b]], True)
+            for b, (x, y, w, h, _id) in enumerate(v["buttons"])]
+
+
+def launch_on_monitor(left, top, right, bottom):
+    return bool(user32.MonitorFromRect(ctypes.byref(RECT(left, top, right, bottom)), 0))   # MONITOR_DEFAULTTONULL
+
+
+@register("launch_exact")
+def case_launch_exact(_):
+    """The launcher against the original LAUNCHER.EXE.
+
+    1. Its face, button by button: none held, and each of the ten held - against the original's window
+       (its WM_PAINT and what each of its buttons painted itself, run by the emulator), pixel for pixel;
+       and held through the mouse: pressed on the button, let go off it, which is no click.
+    2. The shape of its window: every pixel's hit test, against the buttons the original made.
+    3. At 150 % and 200 %: the right size, the tooltips over the right places, and a button held
+       changing nothing outside that button.
+    4. What [launcher] says is what it starts with; every menu, entry by entry, as the vectors recorded
+       it (50 entries through the real window); a choice saved and read back at the next start; a kind
+       with no such variant starting nothing; the tray icon's messages; EXIT closing it.
+    5. Where it opens, by the original's rule, on this screen.
+    Needs the originals + unicorn.  Returns the number of mismatches (0 = pass)."""
+    try:
+        import unicorn  # noqa: F401
+    except ImportError:
+        print("SKIP launch_exact: unicorn not available")
+        return 0
+    if not (ROOT / "extracted" / "YUKIKAZE" / "LAUNCHER.EXE").exists():
+        print("SKIP launch_exact: originals not available")
+        return 0
+    v = launch_vectors()
+    bad = frames = hits = 0
+    w, h = v["size"]
+    assert all(launch_hit_expectation(v, x, y) == r for x, y, r in v["hits"])
+    refs = {held: launch_reference(held) for held in (-1,) + tuple(range(10))}
+    assert (refs[-1][0], refs[-1][1]) == (w, h)
+    # 1. the face, button by button, held through the mouse and let go off it
+    with LaunchRun() as run:
+        shots = [(run.frame, run.state, -1, "nothing held")]
+        for button in range(10):
+            x, y = run.centre(button)
+            run.post(WM_LBUTTONDOWN, x, y, 1)
+            shots.append(run.settle(button) + (button, "button %d held" % button))
+            run.post(WM_MOUSEMOVE, 12, 29)                  # off the button, onto the face
+            shots.append(run.settle(-1) + (-1, "button %d, the cursor off it" % button))
+            run.post(WM_LBUTTONUP, 12, 29)
+            shots.append(run.settle(-1) + (-1, "button %d, let go off it" % button))
+        for frame, state, held, what in shots:
+            frames += 1
+            rw, rh, rows = refs[held]
+            bad += compare_frame(frame, rw, rh, rows, "launcher, %s" % what)
+            if state is None or state["held"] != held or state["types"] != v["defaults"]:
+                print("MISMATCH launcher, %s: the app says %s (wanted held %d, types %s)" % (what, state, held, v["defaults"]))
+                bad += 1
+        started = run.wait_log(LAUNCH_CLICK, 0) + run.wait_log(LAUNCH_NOTHING, 0) + run.child_starts()
+        if started:
+            print("MISMATCH launcher: letting a button go off it did something: %s" % [m.group(0) for m in started])
+            bad += 1
+        # 2. the shape of its window: every pixel, and one around
+        wrong = [(x, y) for y in range(-1, h + 1) for x in range(-1, w + 1) if run.hit(x, y) != launch_hit_expectation(v, x, y)]
+        hits += (h + 2) * (w + 2)
+        if wrong:
+            print("MISMATCH launcher: %d of %d hit tests differ, first at %s" % (len(wrong), (h + 2) * (w + 2), wrong[0]))
+            bad += 1
+        tips = run.tooltips()
+        if tips != launch_tooltips_expectation(v, "ja", "1"):
+            print("MISMATCH launcher: the tooltips are %s" % (tips,))
+            bad += 1
+    tile_differs = {held: refs[held][2] != refs[-1][2] for held in range(10)}    # its pressed tile is another one
+    # 3. 150 % and 200 %
+    for scale in ("1.5", "2"):
+        with LaunchRun(scale=scale) as run:
+            base = run.frame.bgra()
+            assert (run.frame.w, run.frame.h) == (muldiv(w, *launch_scale(scale)), muldiv(h, *launch_scale(scale))), \
+                (run.frame.w, run.frame.h, scale)
+            tips = run.tooltips()
+            if tips != launch_tooltips_expectation(v, "ja", scale):
+                print("MISMATCH launcher at %s: the tooltips are %s" % (scale, tips))
+                bad += 1
+        fw, fh = muldiv(w, *launch_scale(scale)), muldiv(h, *launch_scale(scale))
+        for button in (0, 4, 5, 9):
+            with LaunchRun(scale=scale, extra=["--show", "press=%d" % button]) as run:
+                got = run.frame.bgra()
+                held_state = run.state
+            frames += 1
+            if (run.frame.w, run.frame.h) != (fw, fh) or held_state["held"] != button:
+                print("MISMATCH launcher at %s: button %d held gives %dx%d, %s" % (scale, button, run.frame.w, run.frame.h, held_state))
+                bad += 1
+            bx, by, bwid, bhei, _id = v["buttons"][button]
+            left, top, right, bottom = launch_sized((bx, by, bwid, bhei), scale)
+            # (the face is resampled as a whole: the filter's reach makes a held tile bleed a few pixels
+            # past its button - three at the most here, measured - nothing may differ further out)
+            margin = int(2 * float(scale)) + 2
+            in_band = lambda x, y: left - margin <= x < right + margin and top - margin <= y < bottom + margin
+            outside = sum(1 for y in range(fh) for x in range(fw)
+                          if not in_band(x, y) and got[(y * fw + x) * 4:(y * fw + x) * 4 + 4] != base[(y * fw + x) * 4:(y * fw + x) * 4 + 4])
+            inside = sum(1 for y in range(top, bottom) for x in range(left, right)
+                         if got[(y * fw + x) * 4:(y * fw + x) * 4 + 4] == base[(y * fw + x) * 4:(y * fw + x) * 4 + 4])
+            if outside or (tile_differs[button] and inside == (right - left) * (bottom - top)):
+                print("MISMATCH launcher at %s: button %d held differs at %d pixels outside its neighbourhood, "
+                      "and looks unchanged at %d inside" % (scale, button, outside, inside))
+                bad += 1
+    # 4. what [launcher] says; every menu; every entry through the real window
+    types = [3, 1, 1, 1, 0, 0, 1, 0, 0, 0]
+    texts = strings("ja")
+    with LaunchRun(ini=dict(("type%d" % i, t) for i, t in enumerate(types) if t != v["defaults"][i]), extra=["--show", "menu"]) as run:
+        if run.state["types"] != types:
+            print("MISMATCH launcher: it starts with %s, the ini says %s" % (run.state["types"], types))
+            bad += 1
+        for button in range(10):
+            menu = run.context(*run.centre(button))
+            if menu != launch_menu_expectation(v, texts, types, button):
+                print("MISMATCH launcher: the menu over button %d is %s" % (button, menu))
+                bad += 1
+        # The tray icon's messages: a right click there opens the face's menu, wherever the icon sits -
+        # over a button too (the remake follows the system: the menu on the button's release; the original
+        # opened its menus on the press); a click on it raises the launcher
+        menu = None
+        before = len(run.menus())
+        user32.PostMessageW(run.hwnd, TRAY_MESSAGE, run.pack(37, 17), 0x0205)       # WM_RBUTTONUP, over button 0
+        deadline = time.time() + 3
+        while len(run.menus()) <= before and time.time() < deadline:
+            time.sleep(0.03)
+        menu = run.menus()[before] if len(run.menus()) > before else None
+        if menu != [(0x0000, 40001, 0, texts["common.exit"])]:
+            print("MISMATCH launcher: the tray icon's right click gives %s" % (menu,))
+            bad += 1
+        n = len(run.wait_log(LAUNCH_TRAY, 0))
+        user32.PostMessageW(run.hwnd, TRAY_MESSAGE, run.pack(37, 17), 0x0400)       # NIN_SELECT: a click on the icon
+        if len(run.wait_log(LAUNCH_TRAY, n + 1)) != n + 1:
+            print("MISMATCH launcher: a click on the tray icon was not answered")
+            bad += 1
+        # EXIT closes it
+        if run.context(12, 29) != [(0x0000, 40001, 0, texts["common.exit"])]:
+            print("MISMATCH launcher: the menu over the face is not EXIT")
+            bad += 1
+        run.command(40001)
+        if run.app.proc.wait(timeout=6) != 0:
+            print("MISMATCH launcher: EXIT ended it with %s" % run.app.proc.returncode)
+            bad += 1
+    # Every entry of every menu through the real window, as the vectors recorded it from the original's
+    # button procedures.  (A choice re-renders nothing, so what the app keeps is read from the lines it
+    # logs as it chooses and from the ini - not from the account of a frame, which stays the last one's.)
+    entries = 0
+    for button, (first, count) in sorted(v["menus"].items()):
+        saved = None
+        with LaunchRun(ini={"type%d" % button: 2}, extra=["--show", "menu"]) as run:   # as the vectors: variant 2 selected
+            shown = run.state["types"]
+            # (40001 is left out: to the original's button procedure it did nothing, but it is EXIT to a window)
+            for menu_id in range(40002, 40011):
+                if run.context(*run.centre(button)) != launch_menu_expectation(v, texts, shown, button):
+                    print("MISMATCH launcher: button %d, the menu before entry %d is not as recorded" % (button, menu_id))
+                    bad += 1
+                ini_before = run.ini()
+                chosen = [m.group(0) for m in (LAUNCH_SELECT.search(line) for line in run.lines()) if m]
+                selects = (button, menu_id) in v["selects"]
+                want = menu_id - first if selects else shown[button]
+                run.command(menu_id)
+                if selects:
+                    m = run.wait_log(LAUNCH_SELECT, len(chosen) + 1)[-1]
+                    if tuple(int(m.group(k)) for k in range(1, 4)) != (button, menu_id, want):
+                        print("MISMATCH launcher: button %d, entry %d: the app logs %s" % (button, menu_id, m.group(0)))
+                        bad += 1
+                else:
+                    time.sleep(0.3)                                        # nothing is to come
+                later = [line for line in run.lines() if LAUNCH_SELECT.search(line)]
+                if len(later) != len(chosen) + (1 if selects else 0) \
+                        or run.ini() != (dict(ini_before, **{"type%d" % button: str(want)}) if selects else ini_before):
+                    print("MISMATCH launcher: button %d, entry %d: the ini is %s, %d choice(s) logged; wanted variant %s" % (
+                        button, menu_id, run.ini(), len(later) - len(chosen), want))
+                    bad += 1
+                shown[button] = want
+                entries += 1
+            saved = run.ini()
+        with LaunchRun(ini=saved) as run:                   # the variant chosen last is the one it starts with
+            if str(run.state["types"][button]) != saved["type%d" % button] or run.state["types"][button] != shown[button]:
+                print("MISMATCH launcher: button %d starts with %s, the ini says %s, %d was chosen last" % (
+                    button, run.state["types"], saved, shown[button]))
+                bad += 1
+    # a kind with no such variant: nothing starts
+    with LaunchRun(ini={"type6": 5}) as run:
+        run.click(6)
+        if len(run.wait_log(LAUNCH_NOTHING)) != 1 or run.child_starts() or run.state["types"][6] != 5:
+            print("MISMATCH launcher: photo stand with variant 5: %s" % ([line for line in run.lines() if "launcher: " in line])[-3:])
+            bad += 1
+    # 5. where it opens on this screen: the saved place while the screen is as large as when it was saved
+    #    (and the window on a monitor - the remake does not open it on a screen that is gone), the middle
+    #    of the screen otherwise
+    sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+    centred = [(px, py) for x, _y, _dx, _dy, pw, ph, px, py in v["places"] if x is None and (pw, ph) == (sw, sh)]
+    assert centred, "the vectors have no opening place for this screen (%dx%d)" % (sw, sh)
+    seen = set()
+    for x, y, dx, dy, pw, ph, px, py in v["places"]:
+        if (pw, ph) != (sw, sh) or (x, y, dx, dy) in seen:
+            continue
+        seen.add((x, y, dx, dy))
+        ini = {} if x is None else {"x": x, "y": y, "desktopx": dx, "desktopy": dy}
+        with LaunchRun(pos=None, ini=ini) as run:
+            left, top, right, bottom = run.rect()
+        same_screen = x is not None and (dx, dy) == (sw, sh)
+        want = (px, py) if same_screen and launch_on_monitor(px, py, px + w, py + h) else centred[0]
+        frames += 1
+        if (left, top, right, bottom) != want + (want[0] + w, want[1] + h):
+            print("MISMATCH launcher: opening with %s opens at %s, wanted %s" % (ini, (left, top, right, bottom), want))
+            bad += 1
+    print("launch_exact: %d frames, %d hit tests, %d menu entries, %d opening places, %d mismatch(es)" % (
+        frames, hits, entries, len(seen), bad))
+    return bad
+
+
+def launch_program(v, button, type_):
+    """(file, folder) the vectors say the original started for button `button` with variant `type_`;
+    (None, None) where it started nothing."""
+    return next(((f, d) for b, t, f, d in v["launches"] if b == button and t == type_), (None, None))
+
+
+def process_exit_code(pid, timeout):
+    """The exit code of the process `pid` once it has ended within `timeout` seconds; None where it is
+    gone already or did not end."""
+    handle = kernel32.OpenProcess(0x00100000 | 0x1000, False, pid)     # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        if kernel32.WaitForSingleObject(handle, int(timeout * 1000)) != 0:
+            return None
+        code = wt.DWORD()
+        return code.value if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) else None
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def launch_child_window(run, pid, timeout=5.0):
+    """Waits until the process `pid` has a window of its own on the run's desktop; -> whether it has."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if windows_of(run.app.desk, pid):
+            return True
+        time.sleep(0.03)
+    return False
+
+
+def launch_child_log(run, name, timeout=6.0):
+    """The log an accessory started by the launcher wrote, once it has created its window (its line
+    'after OnCreated') or `timeout` is over; '' where there is none."""
+    path = run.folder / "settings" / ("log-%s.txt" % name)
+    deadline = time.time() + timeout
+    text = ""
+    while True:
+        data = read_shared(path)
+        text = data.decode("utf-8-sig", "replace") if data else ""
+        if "after OnCreated" in text or time.time() >= deadline:
+            return text
+        time.sleep(0.05)
+
+
+def launch_desktop():
+    """(x, y, width, height) of the virtual screen: every monitor there is."""
+    return (user32.GetSystemMetrics(76), user32.GetSystemMetrics(77),     # SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN
+            user32.GetSystemMetrics(78), user32.GetSystemMetrics(79))     # SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN
+
+
+@register("launch_flow")
+def case_launch_flow(_):
+    """The launcher doing what it is for, on its private desktop.
+
+    1. A click on each of the seven kinds that are in the archive starts that accessory - a second
+       Yukikaze.exe, on the same desktop, with the launcher's language, settings folder and log - which
+       shows itself, logs where it is, and ends by itself (a test run only ever starts test runs).
+    2. What starts follows the variant chosen in the menu.
+    3. The wallpaper and the two puzzles, which are not in the archive: a message box of the app's own
+       says so - the strings' text, in each of the three languages, the box dismissed with its button -
+       and nothing starts.
+    4. Dragged: the rectangle the system proposes (WM_MOVING) is left where the original's rule leaves
+       it, on this screen - every drag of the vectors through the real window.  Told that the display
+       changed, a launcher put wherever the vectors put one is brought where a drag could have left it
+       (the original did nothing there: one left off every screen stayed lost).
+    Returns the number of mismatches (0 = pass)."""
+    v = launch_vectors()
+    bad = starts = boxes = 0
+    exe = str(EXE)
+    # 1. the seven kinds that are in the archive  (menus are logged, not opened: opened, one would block
+    #    the app's thread for good on a private desktop)
+    with LaunchRun(extra=["--show", "menu"]) as run:
+        desk = run.app.name
+        started = []
+        for button in range(7):
+            type_ = run.state["types"][button]
+            file, folder = launch_program(v, button, type_)
+            name = launch_accessory(file)
+            before = len(run.child_starts())
+            run.click(button)
+            m = run.wait_log(LAUNCH_STARTED, before + 1)[-1]
+            click = run.wait_log(LAUNCH_CLICK, before + 1)[-1]
+            command = run.wait_log(LAUNCH_COMMAND, before + 1)[-1].group(1)
+            pid, got = int(m.group(1)), m.group(2)
+            starts += 1
+            if (pid, got) != (pid, name) or tuple(click.group(k) for k in (1, 2, 3, 4, 5)) != (
+                    str(button), str(type_), name, file, folder):
+                print("MISMATCH launcher: button %d (variant %d): the app logs %s / %s; wanted %s, the original's %s in %s" % (
+                    button, type_, click.group(0), m.group(0), name, file, folder))
+                bad += 1
+            head = '"%s" --accessory %s ' % (exe, name)
+            wanted = [command.startswith(head), " --lang ja " in command + " ", ' --settings-dir "%s" ' % (run.folder / "settings") in command + " ",
+                      " --desktop %s " % desk in command + " ", " --log " in command + " ", command.endswith(" --quit-after %d" % LAUNCH_CHILD_MS)]
+            if not all(wanted):
+                print("MISMATCH launcher: button %d starts it with %r" % (button, command))
+                bad += 1
+            shown = launch_child_window(run, pid) if name != "mailcheck" else True   # (the mail checker's window hides at rest)
+            started.append((button, name, pid, shown))
+        for button, name, pid, shown in started:
+            code = process_exit_code(pid, LAUNCH_CHILD_MS / 1000.0 + 5)
+            log = launch_child_log(run, name)
+            if code != 0 or not shown or "accessory=%s " % name not in log or "desktop=%s" % desk not in log \
+                    or "lang=ja" not in log:
+                print("MISMATCH launcher: %s ended with %s, shown %s, logged %s" % (
+                    name, code, shown, [line[13:] for line in log.splitlines()[:4]]))
+                bad += 1
+        # 2. the variant chosen in the menu is the one that starts
+        first, _count = v["menus"][2]
+        if run.context(*run.centre(2)) != launch_menu_expectation(v, strings("ja"), run.state["types"], 2):
+            print("MISMATCH launcher: the calendar's menu before choosing is not as recorded")
+            bad += 1
+        run.command(first + 1)
+        chosen = [line for line in run.lines() if LAUNCH_SELECT.search(line)]
+        run.wait_log(LAUNCH_SELECT, len(chosen) + 1)
+        before = len(run.child_starts())
+        run.click(2)
+        m = run.wait_log(LAUNCH_STARTED, before + 1)[-1]
+        starts += 1
+        pid = int(m.group(1))
+        if m.group(2) != "calendar2" or launch_program(v, 2, 1)[0] != "calendar2.exe":
+            print("MISMATCH launcher: calendar with 'small' chosen starts %s" % m.group(2))
+            bad += 1
+        elif process_exit_code(pid, LAUNCH_CHILD_MS / 1000.0 + 5) != 0:
+            print("MISMATCH launcher: calendar2 did not end by itself")
+            bad += 1
+    # 3. the kinds that are not in the archive
+    for lang in ("ja", "zh", "en"):
+        texts = strings(lang)
+        with LaunchRun(lang=lang) as run:
+            for button in (7, 8, 9):
+                # (each line is waited for beyond the boxes before it: a count of one would be satisfied
+                # by the last button's lines before this box is there)
+                missing = len(run.wait_log(LAUNCH_MISSING, 0))
+                messages = len(run.wait_log(LAUNCH_MESSAGE, 0))
+                run.post(WM_LBUTTONDOWN, *run.centre(button), wparam=1)
+                run.settle(button)
+                run.post(WM_LBUTTONUP, *run.centre(button))          # the box that comes blocks the message loop: no settle after
+                m = run.wait_log(LAUNCH_MISSING, missing + 1)[-1]
+                said = run.wait_log(LAUNCH_MESSAGE, messages + 1)[-1]
+                dlg = run.dialog()
+                caption, shown = describe(dlg)[1], run.dialog_text(dlg)
+                boxes += 1
+                want = texts["launch.missing"] % texts["accessory." + LAUNCH_LABELS[button]]
+                if int(m.group(1)) != button or said.group(1) != "information" or said.group(2) != want or shown != want \
+                        or caption != texts["title.launcher"] or run.child_starts():
+                    print("MISMATCH launcher (%s), button %d: the box %r says %r, logged %r; wanted %r" % (
+                        lang, button, caption, shown, said.group(0), want))
+                    bad += 1
+                if not run.answer(dlg):
+                    print("MISMATCH launcher (%s), button %d: the box did not go" % (lang, button))
+                    bad += 1
+            if run.app.proc.poll() is not None:
+                print("MISMATCH launcher (%s): it ended during the boxes (code %s)" % (lang, run.app.proc.returncode))
+                bad += 1
+    # 4. the drag rule, through the real window
+    sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+    dx, dy, dw, dh = launch_desktop()
+    desktop = (dx, dy, dx + dw, dy + dh)
+    # (the vectors were recorded on single screens: on a desktop of several the app's bounds are not the
+    # vectors', and only the rule's promise is checked - the size kept, the rectangle inside the desktop)
+    one_screen = desktop == (0, 0, sw, sh)
+    if not one_screen:
+        print("NOTE launch_flow: the desktop is %s, not the one screen of %dx%d the vectors were recorded on: "
+              "the drags are checked against the rule's promise only" % (desktop, sw, sh))
+    where = [i for i, d in enumerate(v["drags"]) if d[4:6] == (sw, sh)]
+    assert where, "the vectors have no drag lines for this screen (%dx%d)" % (sw, sh)
+
+    def kept(got, want, size):
+        """The vectors' answer - or, on a desktop of several, the same size inside the desktop."""
+        if one_screen:
+            return got == want
+        return (got[2] - got[0], got[3] - got[1]) == size and dx <= got[0] and dy <= got[1] \
+            and got[2] <= dx + dw and got[3] <= dy + dh
+
+    wrong = 0
+    # dragged: the window is asked from inside ("--show moving=<the vectors>": the system does not carry
+    # WM_MOVING between processes), every drag line of the vectors, the i-th answer to the i-th line
+    with LaunchRun(extra=["--show", "moving=" + str(LAUNCH_FILE)]) as run:
+        answers = run.wait_log(LAUNCH_DRAG, len(v["drags"]))
+        asked = int(run.wait_log(LAUNCH_DRAGS, 1)[-1].group(1))
+        if asked != len(v["drags"]) or len(answers) != len(v["drags"]):
+            print("MISMATCH launcher: the window was asked %d drags and answered %d; the vectors have %d" % (
+                asked, len(answers), len(v["drags"])))
+            bad += 1
+        else:
+            for i in where:
+                l, t, r, b, _pw, _ph, wl, wt, wr, wb = v["drags"][i]
+                got = tuple(int(x) for x in answers[i].groups()[4:8])
+                bounds = tuple(int(x) for x in answers[i].groups()[8:])
+                if (one_screen and bounds != desktop) or not kept(got, (wl, wt, wr, wb), (r - l, b - t)):
+                    wrong += 1
+                    if wrong <= 8:
+                        print("MISMATCH launcher: dragged from %s gives %s, bounds %s; wanted %s" % (
+                            (l, t, r, b), got, bounds, (wl, wt, wr, wb)))
+    with LaunchRun() as run:                       # told the display changed, wherever the vectors put one
+        for i in where:
+            l, t, r, b, _pw, _ph, wl, wt, wr, wb = v["drags"][i]
+            run.move(l, t)
+            before, to, bounds = run.display_change()
+            after = run.wait_rect(to)
+            if before != (l, t, r, b) or to != (wl, wt, wr, wb) or (one_screen and bounds != desktop) \
+                    or not kept(after, (wl, wt, wr, wb), (r - l, b - t)):
+                wrong += 1
+                if wrong <= 8:
+                    print("MISMATCH launcher: a display change with it at %s: it says %s -> %s, bounds %s, "
+                          "and it is at %s; wanted %s" % ((l, t, r, b), before, to, bounds, after, (wl, wt, wr, wb)))
+    if wrong > 8:
+        print("  ... %d wrong in all" % wrong)
+    bad += wrong
+    print("launch_flow: %d starts, %d message boxes, %d drags, %d display changes, %d mismatch(es)" % (
+        starts, boxes, len(where), len(where), bad))
+    return bad
+
+
+def launch_tooltip_showing(run, timeout=2.0):
+    """Waits for a tooltip window of the app's that is showing on the run's desktop; -> it, or None."""
+    found = []
+
+    def cb(hwnd, _):
+        owner = wt.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == run.app.proc.pid and user32.IsWindowVisible(hwnd) and describe(hwnd)[0] == "tooltips_class32":
+            found.append(hwnd)
+        return True
+
+    deadline = time.time() + timeout
+    while time.time() < deadline and not found:
+        user32.EnumDesktopWindows(run.app.desk, WNDENUMPROC(cb), 0)
+        time.sleep(0.05)
+    return found[0] if found else None
+
+
+@register("launch_shots")
+def case_launch_shots(_):
+    """The launcher as the system shows it.
+
+    1. Its face with nothing held and with each of the ten buttons held (pressed on it, let go off it: no
+       accessory is started), magnified - and the window itself as PrintWindow gives it.
+    2. At 150 % and 200 %.
+    3. In each language: the three menus - EXIT on the face, the clocks' four sizes, large and small - as
+       text panels (a popup cannot open on a private desktop), each compared with what the vectors and the
+       strings say; and the ten tooltips' texts, compared the same way.
+    4. The box that says a kind is not in the archive, three languages x three kinds, as the system
+       renders it (PrintWindow).
+    5. A tooltip of the system's own, asked for by moving the mouse over a button by message: whether one
+       shows on a private desktop is said in the output either way.
+    Returns the number of mismatches (0 = pass)."""
+    v = launch_vectors()
+    folder = OUT / "launcher"
+    folder.mkdir(parents=True, exist_ok=True)
+    bad = 0
+    texts = {lang: strings(lang) for lang in ("ja", "zh", "en")}
+    # 1. the face, button by button
+    items = []
+    with LaunchRun() as run:
+        items.append(("the composed frame, x3", zoom(run.frame, 0, 0, run.frame.w, run.frame.h, 3)))
+        shown = capture_printwindow(run.hwnd, 0x00E8E8E8)
+        items.append(("the window as PrintWindow gives it, x3", zoom(shown, 0, 0, shown.w, shown.h, 3)))
+        for button in range(10):
+            bx, by, _bw, _bh, _id = v["buttons"][button]
+            run.post(WM_LBUTTONDOWN, *run.centre(button), wparam=1)
+            frame, _state = run.settle(button)
+            run.post(WM_MOUSEMOVE, 12, 29)                   # off the button: let go there is no click
+            run.post(WM_LBUTTONUP, 12, 29)
+            run.settle(-1)
+            items.append(("button %d held: %s" % (button, texts["ja"]["accessory." + LAUNCH_LABELS[button]]),
+                          zoom(frame, bx - 18, by - 18, 60, 60, 4)))
+        if run.child_starts():
+            print("MISMATCH launcher: a button let go off it started %s" % [m.group(0) for m in run.child_starts()])
+            bad += 1
+    sheet(items, folder / "held.png", columns=4, cell=(500, 270),
+          title="the launcher: its frame, the window as the system gives it, and each button held (60 x 60 around the button, x4)")
+    # 2. at 150 % and 200 %
+    items = []
+    for scale, factor in (("1.5", 3), ("2", 2)):
+        with LaunchRun(scale=scale) as run:
+            items.append(("at %s: %dx%d, x%d" % (scale, run.frame.w, run.frame.h, factor),
+                          zoom(run.frame, 0, 0, run.frame.w, run.frame.h, factor)))
+    sheet(items, folder / "scales.png", columns=2, cell=(710, 310),
+          title="what a monitor at 150 % and at 200 % shows (the face is resampled whole)")
+    # 3. the menus and the tooltips, language by language (a variant other than the default chosen on two
+    #    buttons, to see the radio mark where the choice put it)
+    for lang in ("ja", "zh", "en"):
+        lines = []
+        with LaunchRun(lang=lang, ini={"type0": 1, "type2": 1}, extra=["--show", "menu"]) as run:
+            types = run.state["types"]
+            if types[0] != 1 or types[2] != 1:
+                print("MISMATCH launcher (%s): it starts with %s, the ini chose 1 for buttons 0 and 2" % (lang, types))
+                bad += 1
+            tips = run.tooltips()
+            if tips != launch_tooltips_expectation(v, lang, "1"):
+                print("MISMATCH launcher (%s): the tooltips are %s" % (lang, tips))
+                bad += 1
+            for button in (-1, 0, 2):
+                what = ("right click on the face" if button < 0 else
+                        "right click on button %d (%s), variant %d selected" % (button, tips[button][2], types[button]))
+                menu = run.context(12, 29) if button < 0 else run.context(*run.centre(button))
+                if menu != launch_menu_expectation(v, texts[lang], types, button):
+                    print("MISMATCH launcher (%s): the menu over button %d is %s" % (lang, button, menu))
+                    bad += 1
+                lines.append(what + ":")
+                for kind, menu_id, state, text in menu or []:
+                    lines.append("      %-5s id=%-6d %s %s" % ("radio" if kind == 0x0200 else "item", menu_id,
+                                                             "(o)" if state & 8 else "   ", text))
+            lines.append("the tooltips (one per button):")
+            lines += ["      %2d  %s" % (button, text) for button, _rect, text, _added in tips]
+        save_png(folder / ("menu_%s.png" % lang), text_surface(lines, width=640))
+    # 4. the box for the kinds that are not in the archive
+    items = []
+    for lang in ("ja", "zh", "en"):
+        with LaunchRun(lang=lang) as run:
+            for button in (7, 8, 9):
+                missing = len(run.wait_log(LAUNCH_MISSING, 0))
+                run.post(WM_LBUTTONDOWN, *run.centre(button), wparam=1)
+                run.settle(button)
+                run.post(WM_LBUTTONUP, *run.centre(button))
+                run.wait_log(LAUNCH_MISSING, missing + 1)
+                dlg = run.dialog()
+                time.sleep(0.4)                               # let it paint
+                items.append(("%s, button %d (%s)" % (lang, button, texts[lang]["accessory." + LAUNCH_LABELS[button]]),
+                              capture_printwindow(dlg, 0x00E8E8E8)))
+                if not run.answer(dlg):
+                    print("MISMATCH launcher (%s), button %d: the box did not go" % (lang, button))
+                    bad += 1
+    sheet(items, folder / "missing.png", columns=3, cell=(560, 210),
+          title="a kind that is not in the archive: its box, three languages x three kinds (as the system renders it)")
+    # 5. a tooltip of the system's own
+    with LaunchRun() as run:
+        run.post(WM_MOUSEMOVE, *run.centre(0))
+        tip = launch_tooltip_showing(run)
+        if tip:
+            _cls, text, size = describe(tip)
+            save_png(folder / "tooltip.png", capture_printwindow(tip, 0x00E8E8E8))
+            print("tooltip: one showed over button 0 - %dx%d, %r (launcher/tooltip.png)" % (size[0], size[1], text))
+        else:
+            print("NOTE launch_shots: no tooltip showed on the private desktop (the cursor itself cannot be moved "
+                  "there): the tooltips are verified by their texts in the log only")
+    print("wrote launcher/held.png, launcher/scales.png, launcher/menu_ja.png, launcher/menu_zh.png, launcher/menu_en.png, "
+          "launcher/missing.png")
+    return bad
+
+
 def main():
     names = sys.argv[1:]
     if not names or names == ["list"]:
