@@ -1712,6 +1712,344 @@ def case_memo_shots(_):
     sheet(items, OUT / "memo_shots_text.png", columns=3, cell=(560, 780), title="The pad's text as rendered, x3: ja / zh / en")
 
 
+# ---------------------------------------------------------------- calculators
+WM_KEYDOWN, WM_KEYUP, VK_SHIFT, VK_CONTROL = 0x0100, 0x0101, 0x10, 0x11
+_ti(user32.AttachThreadInput, wt.DWORD, wt.DWORD, wt.BOOL)
+_ti(user32.GetKeyboardState, ctypes.POINTER(ctypes.c_ubyte))
+_ti(user32.SetKeyboardState, ctypes.POINTER(ctypes.c_ubyte))
+CALC_TOKEN = {100 + d: str(d) for d in range(10)}       # a calculator key's id -> how the vectors spell it
+CALC_TOKEN.update({110: "+", 111: "-", 112: "*", 113: "/", 114: "=", 115: "AC", 116: "C", 117: "M+", 118: "M-",
+                   119: "MR", 120: "MC", 121: ".", 122: "%", 130: "EXIT"})
+CALC_TOKEN_KEY = {token: key for key, token in CALC_TOKEN.items()}
+CALC_LINE = re.compile(r'calculator: powered=(\d) display="([^"]*)" b="([^"]*)" c="([^"]*)" m=(\d) e=(\d) held=(\d)')
+_calc_oracles = {}
+
+
+def calculator_oracle(variant):
+    """The original CALCULATOR<variant> with its face up and its keys answering, its window procedure
+    interpreted by tools/emu.py."""
+    tools_path()
+    from emu import CalculatorOracle
+    if variant not in _calc_oracles:
+        _calc_oracles[variant] = CalculatorOracle(variant)
+        _calc_oracles[variant].power_on()
+    return _calc_oracles[variant]
+
+
+def calc_keys(variant):
+    """{id: (x, y, w, h)} of the original's 24 keys, in logical pixels."""
+    return calculator_oracle(variant).buttons()
+
+
+def calc_clicks(keys):
+    """The steps that click the keys a sequence names: "5+3=" -> [("click", 105), ("click", 110), ...]"""
+    tools_path()
+    from golden_vectors import calc_expand
+    return [("click", CALC_TOKEN_KEY[t]) for t in calc_expand(keys)]
+
+
+def calc_log_states(path):
+    """The app's account of its panels, one dict per composed frame, from its log."""
+    states = []
+    if path.exists():
+        for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            m = CALC_LINE.search(line)
+            if m:
+                states.append({"powered": int(m.group(1)), "display": m.group(2), "line_b": m.group(3),
+                               "line_c": m.group(4), "m": int(m.group(5)), "e": int(m.group(6)), "held": int(m.group(7))})
+    return states
+
+
+def calc_post_key(hwnd, vk, shift=False, control=False):
+    """Posts a WM_KEYDOWN / WM_KEYUP pair to a window with Shift / Ctrl held or not - as far as the
+    window's own thread sees it: its key state is set through a shared input queue (the app asks
+    GetKeyState, which posted messages alone do not touch)."""
+    me = kernel32.GetCurrentThreadId()
+    owner = wt.DWORD()
+    thread = user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+    state = (ctypes.c_ubyte * 256)()
+    user32.GetKeyboardState(state)
+    state[VK_SHIFT], state[VK_CONTROL] = 0x80 if shift else 0, 0x80 if control else 0
+    attached = user32.AttachThreadInput(me, thread, True)
+    try:
+        user32.SetKeyboardState(state)
+        user32.PostMessageW(hwnd, WM_KEYDOWN, vk, 0)
+        time.sleep(0.08)
+        user32.PostMessageW(hwnd, WM_KEYUP, vk, 0)
+    finally:
+        if attached:
+            user32.AttachThreadInput(me, thread, False)
+
+
+def calc_session(variant, steps=(), scale="1", lang="ja", show="on", pause=0.12, extra=()):
+    """Runs the calculator on its private desktop, posts `steps` to its window and returns
+    [(frame, state)] - before the first step and after every one: the frame it composed, and its own
+    account of its panels (the last line of its log by then).
+
+    steps: ("click", key id) | ("down", key id) | ("move", x, y) | ("up", x, y) | ("key", vk[, shift, ctrl]) |
+           ("wait", seconds).  "down" holds the key under the cursor, "move" takes the cursor to a
+           logical point and "up" releases there (off the key: no click), "key" posts a WM_KEYDOWN /
+           WM_KEYUP pair.
+    show: "on" = powered at once (the harness's shortcut past the start-up second), "splash" = never
+    powered, None = the real start: the start-up picture for a second, then the face."""
+    tools_path()
+    from golden_vectors import calc_expand
+    folder = OUT / "calculator" / ("session_%d" % (time.time_ns() & 0x7FFFFFFF))
+    folder.mkdir(parents=True, exist_ok=True)
+    dump, log = folder / "frame.ykd", folder / "settings" / ("log-calculator%d.txt" % variant)
+    args = ["--accessory", "calculator%d" % variant, "--pos", "100,100", "--scale", str(scale),
+            "--settings-dir", "settings", "--lang", lang] + (["--show", show] if show else [])
+    app = App(args + list(extra) + ["--dump", str(dump)], cwd=folder)
+    out = []
+    try:
+        hwnd = app.wait_windows(1)[0]
+        time.sleep(pause)
+        keys, factor = calc_keys(variant), float(scale)
+
+        def post(msg, x, y, wparam=0):
+            user32.PostMessageW(hwnd, msg, wparam,
+                                ((int(round(y * factor)) & 0xFFFF) << 16) | (int(round(x * factor)) & 0xFFFF))
+        for step in [("wait", 0)] + list(steps):
+            kind = step[0]
+            if kind in ("click", "down", "up", "move"):
+                if kind in ("move", "up"):
+                    x, y = step[1], step[2]
+                else:
+                    kx, ky, w, h = keys[step[1]]
+                    x, y = kx + w / 2.0, ky + h / 2.0
+                if kind == "click":
+                    post(WM_LBUTTONDOWN, x, y, MK_LBUTTON)
+                    time.sleep(pause)
+                    post(WM_LBUTTONUP, x, y)
+                else:
+                    post({"down": WM_LBUTTONDOWN, "up": WM_LBUTTONUP, "move": WM_MOUSEMOVE}[kind], x, y,
+                         MK_LBUTTON if kind == "down" else 0)
+            elif kind == "key":
+                calc_post_key(hwnd, *step[1:])
+            time.sleep(step[1] if kind == "wait" else pause)
+            states = calc_log_states(log)
+            out.append((wait_dump(dump), states[-1] if states else None))
+    finally:
+        app.close()
+    shutil.rmtree(folder, ignore_errors=True)          # everything is read: the session's scratch goes
+    return out
+
+
+def calc_reference(variant, state, pressed=(), powered=None):
+    """The ORIGINAL's window for the state the app reports - the strings written into the original's
+    globals and its WM_PAINT run by the emulator - with the keys `pressed` showing their pressed faces:
+    the plan applied to the exported bitmaps, over the shape the start-up picture's colour key cut
+    (which is how the original cut its window region).  The E mark is asked of that paint with its flag
+    set: the original lit it only for its double-operator quirk, the remake for an error.  A tape line
+    longer than the panel is asked for by its end, which is what the remake shows (the original drew
+    the line's start, off the panel).  `powered`: None = as the app says; False = the start-up picture.
+    -> (w, h, rows of (b, g, r, a))."""
+    tools_path()
+    from emu import CalculatorOracle
+    from golden_vectors import CALC_TAPE_CHARS, calc_plan
+    module = "calculator%d" % variant
+    show = state["powered"] if powered is None else int(powered)
+    if show:
+        oracle = calculator_oracle(variant)
+    else:
+        oracle = CalculatorOracle(variant)             # as WM_CREATE leaves it: the start-up picture is up
+    fit = CALC_TAPE_CHARS[variant]
+    plan = calc_plan(oracle, display=state["display"], line_b=state["line_b"][-fit:], line_c=state["line_c"][-fit:],
+                     flag_m=state["m"], flag_e=0 if show and state["e"] else 0xFF, show=show)   # (the flag: 0 = lit, 0xFF = out)
+    frame = keyed_frame(module, 109)                   # the start-up picture decides the window's shape
+    for b in plan:
+        blit_into(frame, module, b)
+    for ctl_id, (x, y, _w, _h) in sorted(calc_keys(variant).items()):
+        for b in oracle.draw_item(ctl_id, ctl_id in pressed):
+            blit_into(frame, module, (x + b.x, y + b.y, b.w, b.h, b.bmp, b.sx, b.sy, b.rop))
+    return frame_rows(frame)
+
+
+def calc_compare(variant, frame, state, pressed=(), what=""):
+    """The app's frame against the original's paint of the state the app says it is in; -> differing
+    pixels (1, and a line, when the app logged no state)."""
+    if state is None:
+        print("MISMATCH %s: the app logged no state" % what)
+        return 1
+    w, h, rows = calc_reference(variant, state, pressed)
+    return compare_frame(frame, w, h, rows, what)
+
+
+# What the keys type.  Every frame after every key is compared with the original's paint of the state
+# the app reports - whatever the sums come to: where the original's arithmetic is wrong the remake's
+# result is painted by the original's own code all the same.
+CALC_SCENARIOS = {
+    1: ["123456789", "987654321", "120120120", "12+34*56/7=", "1/0=", "5-10=", "0.1-0.5=", "2/3=", "999999999+1=",
+        "0.12345678", "12345678.", ".5+1=", "5+3%", "200-10%", "5,M+", "5,+,3,M+,MR", "123456789-123456788=",
+        "0.0000001*0.1=", "5+3==", "1-1000=", "1234567890123=", "5,+,3,=,M+,MC", "9.9999999", "123456789+987654321=",
+        "1/3*3=", "5,+,3,M+,4,=", "7,+,3,MR,=", "5,+,3,=,C,4,+,1,=", "5,+,*,3,=", "1,/,0,=,C,5,+,3,=", "9999999999."],
+    2: ["12345", "98760", "50505", "12+34*5=", "1/0=", "5-10=", "0.1-0.5=", "2/3=", "99999+1=", "0.123", "1234.",
+        ".5+1=", "5+3%", "200-10%", "5,M+", "5,+,3,M+,MR", "12345-12344=", "5+3==", "1-1000=", "5,+,3,=,M+,MC",
+        "9.999", "1234+5678=", "5,+,3,M+,4,=", "7,+,3,MR,=", "5,+,3,=,C,4,+,1,=", "5,+,*,3,=", "1,/,0,=,C,5,+,3,="],
+}
+# Sequences on which the ORIGINAL's own key handling is sound - established key by key with
+# tools/emu.py against the model (tests/_scratch/_calc_agree.py): there its state after every key
+# must be the remake's (display, both tape lines, the M mark).  Not in here on purpose: everything
+# where the original is wrong or only quirky - a truncated quotient (2 / 3 = 0.6666666), a percentage
+# after + or - (5 + 3 % = 5.03), a memory key without an operator before it (5 M+ keeps 0), a
+# negative result near zero (0 - 0.5 = E), '=' pressed again (it does nothing), C (which keeps the
+# operator waiting), a line grown past fifteen characters (it is split), an operator typed after a
+# result (the line then starts with the operator).
+CALC_AGREED = {
+    1: ["12+34*56/7=", "10/4=", "7/2=", "1/3=", "1/0=", "1,/,0,=,5,+,3,=", "1,/,0,=,C,5,+,3,=", "5,/,0,=,M+",
+        "5,/,0,+,C,3,=", "0/0=", "999999999+1=", "999999999*2=", "99999999.95=", "5,+,999999999,=", "0-5=",
+        "0.1-0.5=", "5-10=", "0,-,999999999,=", "0,-,123456789,=", "5-5=", "200,*,10,%", "200,/,10,%", "5,=,=",
+        "=,5", "AC,5,=", "5,+,3,AC,7,=", "5,C", "5,.,.", "0,0,0,5", "5,.,5,.,5", "0.1+0.2=", "5,M+,3,M+,4,=",
+        "5,M+", "5,M+,M+", "5,M-,3,M-", "5,+,3,M+", "5,=,M+", "1,2,3,4,5,6,7,8,9,0,1,2,3,=", "12345678.,9,=",
+        "0.,0,0,0,0,0,0,1,2,3,=", "1234567.,8,9,="],
+    2: ["12+34*56/7=", "10/4=", "7/2=", "8/2=", "1/0=", "1,/,0,=,5,+,3,=", "1,/,0,=,C,5,+,3,=", "1,/,0,=,AC", "5/0=",
+        "5,/,0,+,C,3,=", "0/0=", "5,/,0,=,M+", "1,/,0,=,MR", "0-5=", "3-5=", "1,-,2.5,=", "0.1-0.5=", "5-10=",
+        "1,-,1000,=", "5-5=", "200,*,10,%", "200,/,10,%", "=,%", "5,+,%", "5,=,=", "=,5", "AC,5,=", "5,+,3,AC,7,=",
+        "C", "AC", "5,C", "MC", "5,.,.", "0,0,0,5", "5,.,5,.,5", "0.1+0.2=", "5,M+,3,M+,4,=", "5,M+", "5,M+,M+",
+        "5,M-,3,M-", "5,+,3,M+", "5,=,M+", "5,M+,3,=", "5,M+,3,M+"],
+}
+
+
+@register("calc_exact")
+def case_calc_exact(_):
+    """The calculators, pixel for pixel and key by key.
+
+    1. Every key of both calculators held down: its pressed face against the original's.
+    2. The start-up picture held; and the real start: the picture, then the face a second later.
+    3. The SCENARIOS typed by posted clicks: every frame against the original's paint of the state
+       the app reports; and on the AGREED sequences the original's own key handling is run on the same
+       keys, and its state after each of them must be the app's.
+    4. The keyboard: posted keys, plain and with Shift / Ctrl, must do what the keys do.
+    Needs the originals + unicorn.  Returns the number of mismatches (0 = pass)."""
+    try:
+        import unicorn  # noqa: F401
+    except ImportError:
+        print("SKIP calc_exact: unicorn not available")
+        return 0
+    if not (ROOT / "extracted" / "YUKIKAZE" / "CALCULATOR" / "CALCULATOR1.EXE").exists():
+        print("SKIP calc_exact: originals not available")
+        return 0
+    tools_path()
+    from emu import CalculatorOracle
+    from golden_vectors import CALC_TAPE_CHARS, calc_expand
+    bad = frames = agreed = tails = 0
+    for variant in (1, 2):
+        fit = CALC_TAPE_CHARS[variant]
+        ids = sorted(calc_keys(variant))
+        # 1. every key held: down on it, a look, the cursor off it, up - which is no click
+        steps = []
+        for ctl_id in ids:
+            steps += [("down", ctl_id), ("move", 2, 2), ("up", 2, 2)]
+        shots = calc_session(variant, steps)
+        assert len(shots) == 1 + 3 * len(ids)
+        for i, ctl_id in enumerate(ids):
+            frame, state = shots[1 + 3 * i]
+            frames += 1
+            bad += calc_compare(variant, frame, state, pressed=(ctl_id,), what="calculator%d key %d held" % (variant, ctl_id))
+        # 2. the start-up picture held, then the real start
+        frame, state = calc_session(variant, show="splash")[0]
+        frames += 1
+        bad += calc_compare(variant, frame, state, what="calculator%d start-up picture" % variant)
+        if state is None or state["powered"] != 0:
+            print("MISMATCH calculator%d: with --show splash the app reports %s" % (variant, state))
+            bad += 1
+        real = calc_session(variant, [("wait", 1.3)], show=None, pause=0.25)
+        for got, seen in real:
+            frames += 1
+            bad += calc_compare(variant, got, seen, what="calculator%d real start" % variant)
+        powers = [s["powered"] if s else None for _f, s in real]
+        if powers != [0, 1]:
+            print("MISMATCH calculator%d: the real start went through %s (the picture, then the face a second later)" % (
+                variant, powers))
+            bad += 1
+        # 3. the scenarios, click by click
+        for seq in CALC_SCENARIOS[variant]:
+            for got, seen in calc_session(variant, calc_clicks(seq)):
+                frames += 1
+                bad += calc_compare(variant, got, seen, what="calculator%d typing %s" % (variant, seq))
+                if seen and (len(seen["line_b"]) > fit or len(seen["line_c"]) > fit):
+                    tails += 1
+        for seq in CALC_AGREED[variant]:
+            oracle = CalculatorOracle(variant)
+            oracle.power_on()
+            shots = calc_session(variant, calc_clicks(seq))
+            assert len(shots) == 1 + len(calc_expand(seq))
+            for (_got, seen), token in zip(shots, [""] + calc_expand(seq)):
+                if token:
+                    oracle.press(CALC_TOKEN_KEY[token])
+                want = oracle.state()
+                mine = (seen["display"], seen["line_b"], seen["line_c"], seen["m"]) if seen else None
+                if mine != (want["display"], want["line_b"], want["line_c"], want["flag_m"]):
+                    print("MISMATCH calculator%d %r: after %r the original shows %r, the app %r" % (
+                        variant, seq, token, (want["display"], want["line_b"], want["line_c"], want["flag_m"]), mine))
+                    bad += 1
+                agreed += 1
+    # 4. the keyboard: digits and Shift + '+' (the = key) with Enter; Shift + 5 (which is %), then M+,
+    # Ctrl + R (MR) and Ctrl + C (MC); the pad's + 0 - 3, Delete (= C) and a digit
+    keyboard = [[("key", ord("1")), ("key", ord("2")), ("key", 0xBB, True, False), ("key", ord("3")), ("key", 0x0D)],
+                [("click", 105), ("key", ord("5"), True, False), ("click", 117), ("key", ord("R"), False, True),
+                 ("key", ord("C"), False, True)],
+                [("key", 0x6B), ("key", 0x60), ("key", 0x6D), ("key", 0x63), ("key", 0x2E), ("key", ord("5"))]]
+    expected = ["15", "0.05", "5"]                    # 12 + 3 =; 5 % = 0.05 (recalled, the memory cleared); +0-3, C, 5
+    for variant in (1, 2):
+        for steps, want in zip(keyboard, expected):
+            shots = calc_session(variant, steps)
+            for got, seen in shots:
+                frames += 1
+                bad += calc_compare(variant, got, seen, what="calculator%d keyboard %s" % (variant, steps))
+            if shots[-1][1] is None or shots[-1][1]["display"] != want:
+                print("MISMATCH calculator%d: the keyboard %s ends at %s (the display should read %s)" % (
+                    variant, steps, shots[-1][1], want))
+                bad += 1
+    print("calc_exact: %d frames compared pixel by pixel, %d key steps agreed with the original, %d frames with a tape "
+          "line shown by its end, %d mismatch(es)" % (frames, agreed, tails, bad))
+    return bad
+
+
+CALC_SHOT_KEYS = {1: "1234,+,567,=,M+", 2: "123,+,45,=,M+"}     # a sum, then the memory: the M mark is on
+
+
+@register("calc_shots")
+def case_calc_shots(_):
+    """The two calculators as the system shows them, magnified x2: a sum typed and the memory mark on
+    at scales 1 / 1.5 / 2, the '=' key held, the start-up picture.  Also: the frame must be the same
+    in ja, zh and en (no word in it depends on the language), and the tray menu's items."""
+    bad = 0
+    for variant in (1, 2):
+        w, h = calculator_oracle(variant).SIZE[variant]
+        first = None
+        for lang in ("ja", "zh", "en"):
+            shot = calc_session(variant, calc_clicks(CALC_SHOT_KEYS[variant]), lang=lang)[-1][0]
+            if first is None:
+                first = shot.bgra()
+            elif shot.bgra() != first:
+                print("MISMATCH calculator%d: the %s frame differs from the Japanese one" % (variant, lang))
+                bad += 1
+        for scale in ("1", "1.5", "2"):
+            f = float(scale)
+            frame = calc_session(variant, calc_clicks(CALC_SHOT_KEYS[variant]), scale=scale)[-1][0]
+            assert (frame.w, frame.h) == (int(w * f + 0.5), int(h * f + 0.5)), (frame.w, frame.h, w * f, h * f)   # (sizes are rounded)
+            big = zoom(frame, 0, 0, frame.w, frame.h, 2)
+            save_png(OUT / ("calc%d_scale%s.png" % (variant, scale.replace(".", "_"))), big)
+            print("wrote calc%d_scale%s.png (%dx%d, x2)" % (variant, scale, big.w, big.h))
+        held = calc_session(variant, [("down", 114)])[-1][0]             # '=' held
+        save_png(OUT / ("calc%d_held.png" % variant), zoom(held, 0, 0, held.w, held.h, 2))
+        splash = calc_session(variant, show="splash")[0][0]
+        save_png(OUT / ("calc%d_splash.png" % variant), zoom(splash, 0, 0, splash.w, splash.h, 2))
+    for variant in (1, 2):
+        run_case("calc/menu%d" % variant, ["--accessory", "calculator%d" % variant, "--pos", "100,100",
+                                           "--settings-dir", "settings", "--lang", "ja", "--show", "on"],
+                 menu=True, settle=0.3)
+        log = OUT / ("calc/menu%d" % variant) / "settings" / ("log-calculator%d.txt" % variant)
+        menu = []
+        for line in log.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            m = re.search(r'id=(\d+) state=(0x[0-9a-fA-F]+) text="(.*)"', line)
+            if m:
+                menu.append("id %s %s" % (m.group(1), m.group(3)))
+        print("calculator%d menu: %s" % (variant, menu))
+    return bad
+
+
 def main():
     names = sys.argv[1:]
     if not names or names == ["list"]:
