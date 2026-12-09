@@ -47,6 +47,7 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py calendar_exact calendar_langs   # 月历：三语像素对拍（需原件 + unicorn）/ 三语美术截图
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py calc_exact calc_shots   # 计算器：像素对拍 + 与原版一致的序列（需原件 + unicorn）/ 三语截图
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py photo_exact photo_shots   # 相架：像素对拍（需原件 + unicorn）/ 三语截图
+.venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py mascot_exact mascot_shots   # 吉祥物：48 帧与命中区域对拍、12 条录制飞行逐 tick 对拍（含 1.5 倍）/ 截图
 .venv/Scripts/python.exe -I -X utf8 tools/emu.py <变体> <时> <分> <秒>    # 原版 ANALOG WM_PAINT 的指针多边形
 ```
 
@@ -54,12 +55,17 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 
 - 双精度一律走 SSE2（`-msse2 -mfpmath=sse`）；模拟时钟指针几何逐像素对齐原版，依据
   `tests/golden/analog_hands.txt`（完整角度域 3360 条）。
+- **`-mstackrealign` 不能删**：32 位 Windows 回调窗口过程时只保证 4 字节栈对齐（本机 Win11 实测：`esp % 16`
+  有时是 12、有时是 4），而 GCC 按"入口时是 12"摆放 16 字节对齐的 SSE 栈槽——用到对齐的 `movaps` 的函数在
+  另一条回调路径上就是访问冲突。吉祥物的 `Step` 第一次撞上（此前整个程序的反汇编里只有这一处 `movaps`，
+  所以别的配件一直没崩）。排查时 gdb 的 `bt` 会给出乱掉的返回地址，看故障指令是不是 `movaps`。
 - 数字时钟的翻页状态机（`src/accessories/digital_plan.cpp`）逐帧对齐原版，依据
   `tests/golden/digital_frames.txt`（4 变体 × 2819 帧）；改动后跑 `tools/test.py golden.digital`。
 - **贴图类配件的验收门禁是像素级对拍**：程序 `--dump` 的合成帧必须与"原版录制的 BitBlt 计划 + 导出
   位图 + 原版位运算"的参考帧逐字节相等（数字时钟的 `digital_exact` 是范本，后续模块照做）。
 - 32bpp 表面是**预乘 BGRA**：任何重采样/合成后都必须满足 `颜色 ≤ alpha`，否则 AlphaBlend/DWM 出绿点。
-- 色键素材：只有与 (0,0) 像素**完全相同**的颜色透明（与原版窗口区域逐扫描线判定一致）。
+- 色键素材：只有与 (0,0) 像素**完全相同**的颜色透明（与原版窗口区域逐扫描线判定一致）。唯一的例外是吉祥物
+  的保留斑点模式，见下面吉祥物位图那一条。
 - 对话框模板用代码生成（`app::DialogTemplate`），文案全部来自 `src/i18n/strings_{ja,zh,en}.txt`
   （`tools/gen_strings.py` 生成 `strings_gen.*`，三文件键集必须一致）。
 - 文本键不能叫 `small` / `hyper`（rpcndr.h 的宏）；代码标识符同理，`near` 也在其列。
@@ -97,8 +103,19 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
   进名单。凭印象列的名单错过 5 条。
 - `calculator::BuildPlan` 的末项是"present"（`bmp == -1`），不是绘制；窗口只画 `plan[1 .. count-2]`，画了
   末项等于整帧被机身盖回去。窗口形状取自**启动画面** BMP109 的色键（原版如此裁切）。
-- 程序日志行 `calculator: powered= display= b= c= m= e= held=` 是截图台读取状态的接口（`CALC_LINE`）；
+- 程序日志行 `calculator: powered= display= b= c= m= e= held= press=` 是截图台读取状态的接口（`CALC_LINE`）；
   E 标志 1 = 亮，问原版的绘制代码时要传 `flag_e = 0`（它的约定是 0 = 亮、0xFF = 灭）。
+- **截图台读帧的三条，别退回"睡固定时间后直接 `wait_dump`"**：①读 `--dump` 文件一律走 `read_shared()`（共享删除地
+  打开）——程序是整个改名替换它的，普通 `open()` 做读者会让程序的改名被拒、那一帧丢失；②程序侧
+  `gdi::write_frame_dump` 改名被拒会隔 5 ms 重试，**不能删**；③动作之后用 `settled()` 等到帧序号和日志行都
+  不再变、且这一步的收尾条件成立（键已松开等）再取。宿主一忙（别的会话起模拟器）固定睡眠就会读到过渡态，
+  `calc_exact` 假失败过两回。实测数字在 project_status.md 的"帧文件怎么读"。备忘文件也是替换式写入（`Pad.files()` 同理）。
+- 截图台的 `Surface` 每个占一个 DC 和一个位图，随对象释放（`__del__`）：别把帧读进永不释放的列表，也别在 `Surface`
+  被回收后还留着它的 `dc`。
+- 正则里的 `(\d)` 只截一位：日志行里的键号是 100–130 的三位数（`held=` / `press=`），要写 `(\d+)`；"只判过 0"的
+  字段换一个判据时先看它截全了没有。
+- **参考帧要和被比较的帧用同一种语言取**：`memo_flow` 的"未选中"参考帧曾漏传 `--lang`，简中下挂了大半天才被
+  回归抓出来。
 - 截图台的 `--show on` 让计算器跳过启动画面、`--show splash` 永不通电；断言缩放后的窗口尺寸要四舍五入。
 - 相架（`src/accessories/photostand_model.*` 是无窗口的几何，`photostand.*` 是窗口）：窗口**整面不透明**
   （原版窗口不透明、条带用 SRCCOPY 直贴），三张位图一律 `CLR_INVALID` 加载，没有色键。合成顺序是原版的
@@ -121,3 +138,23 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 - 测试图片全部由 `tests/pictures.py` 现做（BMP / PNG 写出器 + 极简 baseline JPEG 写出器，不引编码库）。
   JPEG 的哈夫曼表**不得把全 1 的码分配出去**（libjpeg 会拒），表不完备反而合法；EXIF 朝向的期望值由
   `pictures.shown()` 按标签定义直接转写，与读取器自己的映射表无关。
+- 吉祥物（`src/accessories/mascot_model.*` 是无窗口的飞行模型，`mascot.*` 是窗口）是**两套向量**：
+  `tests/golden/mascot_ticks.txt` 验流程（12 条录制飞行，`C/K/M/W` 行，tick 行等号后 19 个值，含 rand 的
+  状态），`mascot_steps.txt` 钉边界（原版的 `Within` / `Beside` / `Step` 三个函数被**直接调用**，26135 例）。
+  随机飞行打不到等值边界：变异对照第一轮 18 个里 4 个存活，全是边界盲区（距离恰为 120、`y == 0`、
+  `top == 0`、10 次尝试用尽）——加边界场景或直接调用向量，别靠加长飞行。最后 87 个变异体留 9 个不可观测的
+  （方向微调块总被航向帧覆盖、自身矩形的右缘、恰好 251 像素），清单在 `tests/_scratch/_mascot_mutants.py`。
+- 吉祥物位图里有 582 个孤立的不透明斑点，是美术的一部分：加载用 `gdi::load_bitmap(..., CLR_DEFAULT, true)`
+  （最后一个参数 = 保留斑点），默认的去斑点会把它们吃掉。保留模式下另有 48 个像素一律去掉——各通道与色键
+  相差 ≤ 64 的（多数夹在排气粒子中间，1.5 倍下是紫色噪点）。参考侧的 `mascot_shown()` 与 `mascot_exact` 钉的
+  48 这个数要和加载器同步改；成因没有考证，别说成"JPEG 噪声"（EXE 里没有任何压缩图像的签名）。
+- 原版吉祥物有几处**照抄没有意义**，重制不抄（决定与依据在 project_status.md）：菜单项 40004（"不动"，
+  菜单里根本没有）、既无前台窗口又无任务栏时读栈上残留、换机体时泄漏 3 张位图、`action` 不是 0/1 时朝垃圾飞。
+- 吉祥物窗口：不透明像素答 `HTCLIENT`（不可拖动，原版就不能拖）、透明像素答 `HTTRANSPARENT`（等同原版的
+  窗口区域），右键出菜单；`WS_EX_NOACTIVATE`，只在菜单期间放开，菜单关了把之前的前台窗口还回去。
+  场地是整个虚拟桌面，按**启动时**的比例换算（窗口跨到另一种 DPI 的显示器时尺寸变、位置映射不变）。
+- 截图台读数：`--show frame=<机体>:<槽位>` 定格一帧（给 `--dump` 和逐像素 `WM_NCHITTEST` 探测）；
+  `--show script=<mascot_ticks.txt>` 以最快速度飞完录制飞行，每 tick 写 `mascot: tick= x= y= … win=l,t,r,b`。
+  向量行的 `region` 是 `-` 或槽位号，程序日志里是 −1。`MulDiv` 对负数是"四舍五入、半数远离零"（−1 × 1.5
+  放在 −2，实测），截图台的 `muldiv` 必须一致。
+- 录制器的区域表在换机体的命令里会**整表重建**并立刻重切窗口：槽位索引要现查，建一次用到底会把它报成"没切"。

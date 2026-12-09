@@ -144,8 +144,9 @@ void Calculator::Compose() {
 void Calculator::Refresh() {
     Compose();
     RenderFrame();
-    app::Log(L"calculator: powered=%d display=\"%S\" b=\"%S\" c=\"%S\" m=%d e=%d held=%d", powered_ ? 1 : 0,
-             calc_.display(), calc_.line_b(), calc_.line_c(), calc_.mark_m() ? 1 : 0, calc_.mark_e() ? 1 : 0, key_down_);
+    app::Log(L"calculator: powered=%d display=\"%S\" b=\"%S\" c=\"%S\" m=%d e=%d held=%d press=%d", powered_ ? 1 : 0,
+             calc_.display(), calc_.line_b(), calc_.line_c(), calc_.mark_m() ? 1 : 0, calc_.mark_e() ? 1 : 0, key_down_,
+             press_.pressed());                      // (press: the key under the mouse, for the screenshot harness)
 }
 
 void Calculator::Press(int key_id) {

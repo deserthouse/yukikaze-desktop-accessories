@@ -101,6 +101,13 @@ _ti(gdi32.StretchBlt, wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c
 _ti(gdi32.DeleteDC, wt.HDC)
 _ti(user32.PostMessageW, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
 _ti(user32.SetProcessDpiAwarenessContext, ctypes.c_void_p)
+_ti(kernel32.CreateFileW, wt.LPCWSTR, wt.DWORD, wt.DWORD, ctypes.c_void_p, wt.DWORD, wt.DWORD, wt.HANDLE)
+kernel32.CreateFileW.restype = wt.HANDLE
+_ti(kernel32.ReadFile, wt.HANDLE, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD), ctypes.c_void_p)
+kernel32.GetFileSize.restype = wt.DWORD
+_ti(kernel32.CloseHandle, wt.HANDLE)
+
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
 WM_PRINTCLIENT, WM_PRINT, WM_CONTEXTMENU, PRF_CLIENT = 0x0318, 0x0317, 0x007B, 0x4
 WM_RBUTTONDOWN, WM_RBUTTONUP = 0x0204, 0x0205
@@ -109,7 +116,9 @@ PW_CLIENTONLY, PW_RENDERFULLCONTENT = 1, 2
 
 
 class Surface:
-    """A 32-bpp top-down DIB section with its own memory DC."""
+    """A 32-bpp top-down DIB section with its own memory DC.  Freed (DC and bitmap) with the object:
+    every frame read makes one, and without that they piled up until the process had its 10000 GDI
+    objects and CreateDIBSection answered NULL."""
 
     def __init__(self, w, h, fill=0x00FFFFFF):
         self.w, self.h = w, h
@@ -122,6 +131,12 @@ class Surface:
         self.dc = gdi32.CreateCompatibleDC(None)
         gdi32.SelectObject(self.dc, self.bmp)
         self.clear(fill)
+
+    def __del__(self):
+        if getattr(self, "dc", None):
+            gdi32.DeleteDC(self.dc)
+        if getattr(self, "bmp", None):
+            gdi32.DeleteObject(self.bmp)
 
     def clear(self, color):
         rect = RECT(0, 0, self.w, self.h)
@@ -137,11 +152,38 @@ class Surface:
         ctypes.memmove(self.bits, bgra_bytes, self.w * self.h * 4)
 
 
+def read_shared(path):
+    """A file's bytes, opened sharing delete as well - or None while there is no such file.  The app
+    replaces its --dump file by renaming a new one over it; a reader that does not share the delete
+    makes that rename fail, and is refused itself when it opens during the replace.  (Measured, both
+    sides hammering at once, 80000 renames: with plain open() 3458 renames failed and 13202 reads were
+    refused; sharing delete, 8 reads were refused.  The app retries its rename besides: 40000 renames
+    under a reader that shares delete, none lost, at most 4 tries.  On a busy host - another session's
+    emulator booting on the machine - the app's rendering shifts until it meets the harness's reading.)"""
+    handle = kernel32.CreateFileW(str(path), 0x80000000, 0x7, None, 3, 0x80, None)   # read; read + write + delete shared; existing
+    if handle is None or handle == INVALID_HANDLE_VALUE:
+        error = ctypes.get_last_error()
+        if error in (2, 3):                                         # no such file, no such path: not written yet
+            return None
+        raise ctypes.WinError(error)
+    try:
+        size = kernel32.GetFileSize(handle, None)
+        data = ctypes.create_string_buffer(max(1, size))
+        got = wt.DWORD()
+        if size and not kernel32.ReadFile(handle, data, size, ctypes.byref(got), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return data.raw[:got.value]
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def from_dump(path):
     """A frame the app wrote with --dump: "YKD1" + u32 width + u32 height (12 bytes) + premultiplied BGRA
     + u32 serial (surf.serial; None for a file without one).  Returns None while the file is incomplete
-    (the app may still be writing it)."""
-    data = Path(path).read_bytes()
+    or not there yet (the app may still be writing it)."""
+    data = read_shared(path)
+    if data is None:
+        return None
     if data[:4] != b"YKD1":
         raise ValueError("not a YKD1 frame: %s" % path)
     w, h = struct.unpack_from("<II", data, 4)
@@ -167,6 +209,27 @@ def wait_dump(path, timeout=5.0):
                 return surf
         time.sleep(0.05)
     raise RuntimeError("no complete frame dump at %s" % path)
+
+
+def settled(dump, read_states, want=None, least=0, quiet=0.12, timeout=6.0):
+    """(frame, state) of an app once it has stopped answering what was last posted to it: its last frame,
+    and the account of itself it wrote right after that frame, nothing new for `quiet` seconds - and with
+    `want`, an account that satisfies it, at least `least` accounts in all.  Read on a fixed sleep
+    instead, a busy host (an emulator booting on it, say) now and then handed out the key still held, or
+    a digit ahead of the log.  read_states: () -> [state dicts] from the app's log.  Past `timeout` it
+    answers with what there is, and the comparison that follows reports it."""
+    deadline = time.time() + timeout
+    last, frame, now = None, wait_dump(dump, timeout), None
+    while True:
+        states = read_states()
+        frame = wait_dump(dump, timeout=max(0.1, deadline - time.time()))
+        now = (states[-1] if states else None, frame.serial, len(states))
+        if len(states) >= least and now == last and (want is None or (now[0] is not None and want(now[0]))):
+            return frame, now[0]
+        if time.time() >= deadline:
+            return frame, now[0]
+        last = now
+        time.sleep(quiet)
 
 
 def composite(src, background=0x00E8E8E8):
@@ -698,8 +761,7 @@ def calendar_session(variant, today, steps=(), scale="1", extra=(), settle=0.3, 
         hwnd = app.wait_windows(1)[0]
         time.sleep(settle)
         post_steps(hwnd, steps)
-        time.sleep(settle)
-        frame = wait_dump(dump)
+        frame, _state = settled(dump, list)           # once the calendar has stopped answering the steps
     finally:
         app.close()
     shutil.rmtree(folder, ignore_errors=True)             # the frame is read: the session's scratch goes
@@ -1164,8 +1226,18 @@ class Pad:
         path.write_bytes(data)
 
     def files(self):
-        """{file name: bytes} of the memo files on disk right now."""
-        return {p.name: p.read_bytes() for p in sorted((self.folder / "settings" / "memo").glob("*.txt"))}
+        """{file name: bytes} of the memo files on disk right now.  Read the way the frame dumps are
+        (sharing delete): the app saves a month by replacing its file, and a plain reader - or the
+        app's replace - was refused now and then."""
+        out = {}
+        for p in sorted((self.folder / "settings" / "memo").glob("*.txt")):
+            try:
+                data = read_shared(p)
+            except OSError:
+                data = None
+            if data is not None:
+                out[p.name] = data
+        return out
 
     def close(self):
         try:
@@ -1593,9 +1665,11 @@ def case_memo_flow(_):
     written over.  Returns the number of failed checks (0 = pass)."""
     kept, typed = "日本語のメモ\r\n二行目 😀", "新しいメモ\nsecond line"
     typed_crlf = typed.replace("\n", "\r\n")
-    plain = calendar_session(1, (2026, 12, 9)).bgra()         # the month with nothing selected, today framed
     failed = 0
     for lang in ("ja", "zh", "en"):
+        # the month with nothing selected, today framed - in the language's own art (the Chinese plate and
+        # plaques are not the Japanese ones; a Japanese frame here failed the Chinese checks for a day)
+        plain = calendar_session(1, (2026, 12, 9), lang=lang).bgra()
         pad = Pad(1, (2026, 12, 9), memos={(2026, 12): {3: kept, 9: "English memo"}}, extra=["--lang", lang], lang=lang)
         try:
             pad.put_file(2026, 11, GARBAGE)
@@ -1721,7 +1795,8 @@ CALC_TOKEN = {100 + d: str(d) for d in range(10)}       # a calculator key's id 
 CALC_TOKEN.update({110: "+", 111: "-", 112: "*", 113: "/", 114: "=", 115: "AC", 116: "C", 117: "M+", 118: "M-",
                    119: "MR", 120: "MC", 121: ".", 122: "%", 130: "EXIT"})
 CALC_TOKEN_KEY = {token: key for key, token in CALC_TOKEN.items()}
-CALC_LINE = re.compile(r'calculator: powered=(\d) display="([^"]*)" b="([^"]*)" c="([^"]*)" m=(\d) e=(\d) held=(\d)')
+CALC_LINE = re.compile(r'calculator: powered=(\d) display="([^"]*)" b="([^"]*)" c="([^"]*)" m=(\d) e=(\d) held=(\d+) '
+                       r'press=(\d+)')                 # (held / press are key ids, 100 and up: one digit was not enough)
 _calc_oracles = {}
 
 
@@ -1756,7 +1831,8 @@ def calc_log_states(path):
             m = CALC_LINE.search(line)
             if m:
                 states.append({"powered": int(m.group(1)), "display": m.group(2), "line_b": m.group(3),
-                               "line_c": m.group(4), "m": int(m.group(5)), "e": int(m.group(6)), "held": int(m.group(7))})
+                               "line_c": m.group(4), "m": int(m.group(5)), "e": int(m.group(6)), "held": int(m.group(7)),
+                               "press": int(m.group(8))})
     return states
 
 
@@ -1783,8 +1859,8 @@ def calc_post_key(hwnd, vk, shift=False, control=False):
 
 def calc_session(variant, steps=(), scale="1", lang="ja", show="on", pause=0.12, extra=()):
     """Runs the calculator on its private desktop, posts `steps` to its window and returns
-    [(frame, state)] - before the first step and after every one: the frame it composed, and its own
-    account of its panels (the last line of its log by then).
+    [(frame, state)] - before the first step and after every one: the frame it composed once it had
+    settled, and its own account of its panels written with that frame (see settled).
 
     steps: ("click", key id) | ("down", key id) | ("move", x, y) | ("up", x, y) | ("key", vk[, shift, ctrl]) |
            ("wait", seconds).  "down" holds the key under the cursor, "move" takes the cursor to a
@@ -1811,6 +1887,7 @@ def calc_session(variant, steps=(), scale="1", lang="ja", show="on", pause=0.12,
                                 ((int(round(y * factor)) & 0xFFFF) << 16) | (int(round(x * factor)) & 0xFFFF))
         for step in [("wait", 0)] + list(steps):
             kind = step[0]
+            before = len(calc_log_states(log))
             if kind in ("click", "down", "up", "move"):
                 if kind in ("move", "up"):
                     x, y = step[1], step[2]
@@ -1826,9 +1903,17 @@ def calc_session(variant, steps=(), scale="1", lang="ja", show="on", pause=0.12,
                          MK_LBUTTON if kind == "down" else 0)
             elif kind == "key":
                 calc_post_key(hwnd, *step[1:])
-            time.sleep(step[1] if kind == "wait" else pause)
-            states = calc_log_states(log)
-            out.append((wait_dump(dump), states[-1] if states else None))
+            if kind == "wait":
+                time.sleep(step[1])
+            # how the step ends: the key let go of ("click", "up"), held ("down"), held with the cursor
+            # off it ("move"), a keyboard key acted on - and each of these steps has the app account of
+            # itself at least once
+            after = {"click": lambda s: s["press"] == 0,
+                     "down": lambda s, key=step[1]: s["press"] == key,
+                     "move": lambda s: s["press"] != 0,
+                     "up": lambda s: s["press"] == 0,
+                     "key": lambda s: s["held"] == 0}.get(kind)
+            out.append(settled(dump, lambda: calc_log_states(log), after, least=before + (1 if after else 0)))
     finally:
         app.close()
     shutil.rmtree(folder, ignore_errors=True)          # everything is read: the session's scratch goes
@@ -2096,8 +2181,8 @@ def photo_log_states(path):
 def photo_session(variant, steps=(), scale="1", lang="ja", picture=None, style=None, extra=(), pause=0.12,
                   ini=None):
     """Runs a photo stand on its private desktop, posts `steps` to its window and returns
-    [(frame, state)] - before the first step and after every one: the frame it composed and its own
-    account of it (the last line of its log by then); (None, None) where a step closed it.
+    [(frame, state)] - before the first step and after every one: the frame it composed once it had
+    settled and its own account of it (see settled); (None, None) where a step closed it.
 
     picture: the file "--show picture=<path>" starts it with; style: the frame last chosen, written to
     the stand's settings before it starts (None: nothing written - the default frame).
@@ -2124,6 +2209,7 @@ def photo_session(variant, steps=(), scale="1", lang="ja", picture=None, style=N
                                 ((int(round(y * factor)) & 0xFFFF) << 16) | (int(round(x * factor)) & 0xFFFF))
         for step in [("wait", 0)] + list(steps):
             kind = step[0]
+            before = len(photo_log_states(log))
             if kind == "cmd":
                 user32.PostMessageW(hwnd, WM_COMMAND, step[1], 0)
             elif kind in ("click", "down", "move", "up"):
@@ -2135,12 +2221,19 @@ def photo_session(variant, steps=(), scale="1", lang="ja", picture=None, style=N
                 else:
                     post({"down": WM_LBUTTONDOWN, "up": WM_LBUTTONUP, "move": WM_MOUSEMOVE}[kind], x, y,
                          MK_LBUTTON if kind == "down" else 0)
-            time.sleep(step[1] if kind == "wait" else pause)
+            if kind == "wait":
+                time.sleep(step[1])
             if kind == "click" and (app.proc.poll() is not None or _photo_window_gone(app)):
                 out.append((None, None))                # EXIT: the stand closed itself
                 break
-            states = photo_log_states(log)
-            out.append((wait_dump(dump), states[-1] if states else None))
+            # how the step ends: the plate held ("down"), let go of while still under the mouse ("move"),
+            # let go of ("up", "click") - every mouse step of the cases is on the plate, and each makes the
+            # app account of itself; a menu entry ("cmd") may change nothing at all
+            after = {"down": lambda s: s["plate"] == 1,
+                     "move": lambda s: s["plate"] == 0,
+                     "up": lambda s: s["plate"] == 0,
+                     "click": lambda s: s["plate"] == 0}.get(kind)
+            out.append(settled(dump, lambda: photo_log_states(log), after, least=before + (1 if after else 0)))
     finally:
         app.close()
     if ini is not None:
@@ -2505,6 +2598,440 @@ def case_photo_shots(_):
                     bad += 1
         print("photostand%d menu (ja): %s" % (variant, [t for _ty, _i, _s, t in photo_menu_items(
             OUT / ("photo/menu%d_ja_frame1" % variant) / "settings" / ("log-photostand%d.txt" % variant))]))
+    return bad
+
+
+# ------------------------------------------------------------------ mascot
+GWL_EXSTYLE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_LAYERED, WS_EX_NOACTIVATE = -20, 0x80, 0x8, 0x80000, 0x08000000
+SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 76, 77, 78, 79
+MASCOT_FRAME_FILE = ROOT / "tests" / "golden" / "mascot_frames.txt"
+MASCOT_TICK_FILE = ROOT / "tests" / "golden" / "mascot_ticks.txt"
+MASCOT_TICK_FIELDS = ("x", "y", "dir", "bank", "angle", "state", "count", "patience", "mode", "side", "tx", "ty", "dx", "dy",
+                      "case", "moves", "region", "frame", "rand")
+MASCOT_TEXTS = {                    # the tray menu, top to bottom and submenus included
+    "ja": ["機体選択", "スーパーシルフ", "メイヴ", "動作パターン", "マウス", "ウインドウ", "終了"],     # the original's, verbatim
+    "zh": ["机体选择", "超级西尔芙", "梅芙", "动作模式", "鼠标", "窗口", "退出"],
+    "en": ["Airframe", "Super Sylph", "Mave", "Behaviour", "Mouse", "Window", "Exit"],
+}
+_mascot_held, _mascot_flight = {}, None
+
+
+def muldiv(n, nr, dr):
+    """Windows' MulDiv: n * nr / dr, rounded to the nearest, halfway away from zero (measured: -1 at 3/2
+    is placed at -2)."""
+    product = n * nr
+    return (-1 if product < 0 else 1) * ((abs(product) + dr // 2) // dr)
+
+
+def mascot_frame_table():
+    """{(airframe, slot): (bitmap id, [(x0, y0, x1, y1), ...])}: what the original loads and shows per slot,
+    and the window region it cut for it (F and R lines of mascot_frames.txt)."""
+    table = {}
+    for line in MASCOT_FRAME_FILE.read_text(encoding="ascii").splitlines():
+        if line.startswith("F "):
+            _f, kind, slot, bmp = line.split()
+            table[(int(kind), int(slot))] = (int(bmp), [])
+        elif line.startswith("R "):
+            _r, kind, slot, _n, rects = line.split(" ", 4)
+            table[(int(kind), int(slot))][1].extend(tuple(int(v) for v in r.split(",")) for r in rects.split())
+    return table
+
+
+def mascot_log_states(path):
+    """What the mascot logged, in order: ("flight", name) | ("command", id, region, frame) |
+    ("tick", {field: int}, (left, top, right, bottom)) | ("done", ticks)."""
+    out = []
+    if path.exists():
+        for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            at = line.find("mascot: ")
+            if at < 0:
+                continue
+            body = line[at + 8:]
+            if body.startswith("script done"):
+                out.append(("done", int(body.split(":")[1].split()[0])))       # "script done: 900 ticks" (of the last flight)
+            elif body.startswith("flight="):
+                out.append(("flight", body[7:]))
+            elif body.startswith("command="):
+                command, region, frame = (p.split("=")[1] for p in body.split())
+                out.append(("command", int(command), -1 if region == "-" else int(region), int(frame)))
+            elif body.startswith("tick="):
+                fields = dict(p.split("=") for p in body.split())
+                rect = tuple(int(v) for v in fields.pop("win").split(","))
+                out.append(("tick", dict((k, int(v, 16) if k in ("angle", "rand") else int(v)) for k, v in fields.items()),
+                            rect))
+    return out
+
+
+def mascot_menu_items(log):
+    """[(path, type, id, state, text)] of the menu the app logged with --show menu: path = "0.1" for the
+    second item of the first submenu."""
+    items = []
+    if log.exists():
+        for line in log.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            m = re.search(r'menu item ([0-9.]*): type=(0x[0-9a-fA-F]+) id=(-?\d+) state=(0x[0-9a-fA-F]+) text="(.*)"',
+                          line)
+            if m:
+                items.append((m.group(1), int(m.group(2), 16), int(m.group(3)), int(m.group(4), 16), m.group(5)))
+    return items
+
+
+class MascotRun:
+    """One mascot on its private desktop, started as `show` has it (None: as a user runs it), its [mascot]
+    settings as `ini` says.  With the block over the process is ended and its scratch folder with it."""
+
+    def __init__(self, show=None, scale="1", lang="ja", ini=None, dump=True):
+        self.folder = OUT / "mascot" / ("session_%d" % (time.time_ns() & 0x7FFFFFFF))
+        (self.folder / "settings").mkdir(parents=True, exist_ok=True)
+        self.ini = self.folder / "settings" / "yukikaze.ini"
+        for key, value in (ini or {}).items():
+            assert kernel32.WritePrivateProfileStringW("mascot", key, str(value), str(self.ini))
+        self.log = self.folder / "settings" / "log-mascot.txt"
+        self.dump = self.folder / "frame.ykd"
+        args = ["--accessory", "mascot", "--scale", str(scale), "--settings-dir", "settings", "--lang", lang]
+        args += ["--show", show] if show else []
+        args += ["--dump", str(self.dump)] if dump else []
+        self.app = App(args, cwd=self.folder)
+        try:
+            self.hwnd = self.app.wait_windows(1)[0]
+        except Exception:
+            self.close()
+            raise
+
+    def rect(self):
+        rc = RECT()
+        user32.GetWindowRect(self.hwnd, ctypes.byref(rc))
+        return rc.left, rc.top, rc.right, rc.bottom
+
+    def command(self, menu_id):
+        user32.PostMessageW(self.hwnd, WM_COMMAND, menu_id, 0)
+
+    def wait_log(self, text, timeout=10.0):
+        """Waits for a line of the log holding `text`; -> the whole log, as mascot_log_states() reads it."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.log.exists() and any(text in line for line in self.log.read_text(encoding="utf-8-sig", errors="replace").splitlines()):
+                return mascot_log_states(self.log)
+            if self.app.proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        raise RuntimeError("the mascot's log never said %r" % text)
+
+    def finish(self, timeout=10.0):
+        """Waits for the mascot to end on its own (the menu's EXIT); -> its exit code, or None."""
+        try:
+            self.app.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
+        return self.app.proc.returncode
+
+    def close(self):
+        self.app.close()
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+
+def mascot_hit_test(hwnd, rect, w, h):
+    """[[bool]]: which pixels of the window take clicks (WM_NCHITTEST answers HTCLIENT), in window pixels."""
+    result = ctypes.c_size_t()
+    rows = []
+    for y in range(h):
+        row = bytearray(w)
+        for x in range(w):
+            packed = (((rect[1] + y) & 0xFFFF) << 16) | ((rect[0] + x) & 0xFFFF)      # screen coordinates
+            user32.SendMessageTimeoutW(hwnd, 0x0084, 0, packed, 2, 1000, ctypes.byref(result))
+            row[x] = 1 if result.value == 1 else 0                                        # HTCLIENT
+        rows.append(bytes(row))
+    return rows
+
+
+def mascot_hold(airframe, slot, scale="1"):
+    """The app showing one frame at rest ("--show frame=<airframe>:<slot>"): -> (frame, which of its pixels
+    take clicks, the window's extended style).  Asked for once per frame."""
+    if (airframe, slot, scale) in _mascot_held:
+        return _mascot_held[(airframe, slot, scale)]
+    with MascotRun(show="frame=%d:%d" % (airframe, slot), scale=scale) as run:
+        time.sleep(0.15)
+        frame = wait_dump(run.dump)
+        hits = mascot_hit_test(run.hwnd, run.rect(), frame.w, frame.h)
+        style = user32.GetWindowLongW(run.hwnd, GWL_EXSTYLE)
+    _mascot_held[(airframe, slot, scale)] = (frame, hits, style)
+    return _mascot_held[(airframe, slot, scale)]
+
+
+def mascot_recorded(scale="1"):
+    """The recorded flights (tests/golden/mascot_ticks.txt) flown by the app ("--show script=<file>"), as it
+    logged them: mascot_log_states() of the run.  Asked for once per scale."""
+    key = "flight_%s" % scale
+    if key not in _mascot_held:
+        with MascotRun(show="script=" + str(MASCOT_TICK_FILE), scale=scale, dump=False) as run:
+            _mascot_held[key] = run.wait_log("script done", timeout=300)
+    return _mascot_held[key]
+
+
+def mascot_shown(bmp):
+    """What the remake shows of one of the mascot's frames: the key colour transparent, and every pixel
+    close to it gone too - the key colour left in the art, noise the original showed (48 across its 48
+    frames, mostly among the exhaust); the exhaust particles themselves stay.
+    -> (w, h, rows of (b, g, r, a), specks dropped)."""
+    plate = exported_bmp("mascot", bmp)
+    key = plate[0][0]
+    h, w = len(plate), len(plate[0])
+    shown = [[None if max(abs(c[0] - key[0]), abs(c[1] - key[1]), abs(c[2] - key[2])) <= 64 else c
+              for c in row] for row in plate]
+    dropped = sum(1 for row in plate for c in row if c != key) - sum(1 for row in shown for c in row if c is not None)
+    return w, h, [[(c[2], c[1], c[0], 255) if c else (0, 0, 0, 0) for c in row] for row in shown], dropped
+
+
+def mascot_plane(bmp):
+    """One of the original's frames as a surface with its key colour transparent, to draw where the
+    mascot flew."""
+    surf = Surface(119, 117, 0)
+    surf.load(bytes(bytearray(part for row in mascot_shown(bmp)[2] for c in row for part in c)))
+    return surf
+
+
+def shrink(src, factor):
+    """A copy shrunk by an integer factor (HALFTONE)."""
+    dst = Surface(max(1, src.w // factor), max(1, src.h // factor), 0x00E8E8E8)
+    gdi32.SetStretchBltMode(dst.dc, 3)
+    gdi32.StretchBlt(dst.dc, 0, 0, dst.w, dst.h, src.dc, 0, 0, dst.w * factor, dst.h * factor, 0x00CC0020)
+    return dst
+
+
+def mascot_trail(states, name, screen, every=3):
+    """A picture of one recorded flight as the app flew it: the plane's frame where the app put its
+    window at every `every`-th tick, over a canvas the size of the flight's screen, shrunk to fit."""
+    width, height = screen
+    factor = max(1, -(-width // 960))                # (ceil): a 7680-wide playfield becomes a quarter
+    canvas = Surface(width, height, 0x00E8E8E8)
+    planes, count = {}, 0
+    current = None
+    for state in states:
+        if state[0] == "flight":
+            current = state[1]
+        elif state[0] == "tick" and current == name:
+            fields = state[1]
+            if count % every == 0 and -200 <= fields["x"] <= width + 100 and -150 <= fields["y"] <= height + 50:
+                if fields["frame"] not in planes:
+                    planes[fields["frame"]] = mascot_plane(fields["frame"])
+                blend(canvas, fields["x"], fields["y"], 119, 117, planes[fields["frame"]])
+            count += 1
+    return canvas if factor == 1 else shrink(canvas, factor)
+
+
+def mascot_want(line):
+    """One line of a recorded flight as the app should account for it: ("flight", name) | ("command", id,
+    region) | ("tick", {field: int}) - the spelling of mascot_log_states(), to compare straight across."""
+    body = line[2:]
+    if line[0] == "C":
+        return ("flight", body.split()[0])
+    if line[0] == "K":
+        command, region = body.split()
+        return ("command", int(command), -1 if region == "-" else int(region))
+    values = body.split("=", 1)[1].split()
+    fields = dict((k, int(v, 16) if k in ("angle", "rand") else (-1 if v == "-" else int(v)))
+                  for k, v in zip(MASCOT_TICK_FIELDS, values))         # (region "-" = the window kept its shape)
+    return ("tick", fields, fields["x"], fields["y"])
+
+
+@register("mascot_exact")
+def case_mascot_exact(_):
+    """The mascot against the original MASCOT.EXE.
+
+    1. Every frame of both airframes (24 slots each): the app's composed frame against the original's
+       bitmap with its colour key transparent, pixel for pixel (less the pixels close to the key colour,
+       JPEG noise the original showed: 48 in all, counted here); and the shape of its window - which
+       pixels take clicks - against the region the original cut for that frame, likewise.
+    2. The twelve recorded flights: flown by the app ("--show script=<file>"), tick for tick every
+       value of the flight as the original's, and its window exactly where the flight is (at 100 % and
+       at 150 %).
+    3. The frames at 150 % and 200 %: the right size, and no pixel with more colour than alpha.
+    4. What [mascot] says is what it starts with (airframe and behaviour); the menu's marks follow;
+       the menu changes both and EXIT closes it with the choice saved.
+    Returns the number of mismatches (0 = pass)."""
+    bad = frames = dropped = 0
+    table = mascot_frame_table()
+    origin = (user32.GetSystemMetrics(SM_XVIRTUALSCREEN), user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+    # 1. every frame, and the shape of its window
+    for airframe in range(2):
+        for slot in range(24):
+            bmp, rects = table[(airframe, slot)]
+            frame, hits, style = mascot_hold(airframe, slot)
+            frames += 1
+            rw, rh, rows, noise = mascot_shown(bmp)
+            dropped += noise
+            what = "mascot airframe %d slot %d (BMP %d)" % (airframe, slot, bmp)
+            bad += compare_frame(frame, rw, rh, rows, what)
+            want = [[0] * rw for _ in range(rh)]
+            for x0, y0, x1, y1 in rects:
+                for y in range(y0, y1):
+                    for x in range(x0, x1):
+                        want[y][x] = 1
+            keyed = frame_rows(keyed_frame("mascot", bmp))[2]
+            if want != [[1 if c[3] else 0 for c in row] for row in keyed]:
+                print("MISMATCH %s: the original's region is not its non-key pixels" % what)
+                bad += 1
+            shape = [bytes(1 if c[3] else 0 for c in row) for row in rows]
+            if shape != hits:
+                off = sum(1 for y in range(rh) for x in range(rw) if shape[y][x] != hits[y][x])
+                print("MISMATCH %s: %d of %d pixels take clicks other than where the original's window region "
+                      "had them (less its noise)" % (what, off, rw * rh))
+                bad += 1
+            missing = (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE) & ~style
+            if missing:
+                print("MISMATCH %s: window style 0x%08x lacks 0x%08x" % (what, style, missing))
+                bad += 1
+    # 2. the recorded flights
+    want = [mascot_want(line) for line in MASCOT_TICK_FILE.read_text(encoding="ascii").splitlines()
+            if line and line[0] in "CKMW"]
+    for scale, num, den in (("1", 1, 1), ("1.5", 3, 2)):
+        got = [s for s in mascot_recorded(scale) if s[0] != "done"]
+        if len(got) != len(want):
+            print("MISMATCH mascot script (scale %s): %d states for %d lines of the flight" % (scale, len(got), len(want)))
+            bad += 1
+        shown = 0
+        for line, state in zip(want, got):
+            if line[0] != "tick":
+                ok = state[:len(line)] == line
+            else:                               # every value of the flight, and its window where the flight is
+                ok = state[0] == "tick" and all(state[1].get(k) == v for k, v in line[1].items())
+                place = (origin[0] + muldiv(line[2], num, den), origin[1] + muldiv(line[3], num, den))
+                ok = ok and state[2] == place + (place[0] + muldiv(119, num, den), place[1] + muldiv(117, num, den))
+            if not ok:
+                bad += 1
+                if shown < 20:
+                    print("MISMATCH mascot script (scale %s): want %r, the app says %r" % (scale, line, state))
+                    shown += 1
+    # 3. at other scales: the right size, and nothing half-transparent but what the key made so
+    for scale, w, h in (("1.5", 179, 176), ("2", 238, 234)):
+        for airframe, slot in ((0, 0), (0, 9), (1, 13), (1, 20)):
+            frame, _hits, _style = mascot_hold(airframe, slot, scale)
+            what = "mascot airframe %d slot %d at %s" % (airframe, slot, scale)
+            if (frame.w, frame.h) != (w, h):
+                print("MISMATCH %s: %dx%d" % (what, frame.w, frame.h))
+                bad += 1
+            raw = frame.bgra()
+            over = sum(1 for i in range(w * h) if max(raw[i * 4:i * 4 + 3]) > raw[i * 4 + 3])
+            if over:
+                print("MISMATCH %s: %d pixels have more colour than alpha" % (what, over))
+                bad += 1
+    # 4. the settings, the menu's marks, EXIT
+    for type_, action in ((0, 0), (1, 1)):
+        with MascotRun(ini={"type": type_, "action": action}) as run:
+            run.wait_log("airframe=%d behaviour=%d" % (type_, action), timeout=5)
+    with MascotRun(ini={"type": 1, "action": 1}) as run:
+        run.command(40006)
+        run.wait_log("airframe=0", timeout=5)
+        run.command(40003)                                  # window, which it is already: nothing changes
+        time.sleep(0.3)
+        run.command(40002)
+        run.wait_log("behaviour=0", timeout=5)
+        run.command(40005)                                  # no such entry: nothing happens
+        time.sleep(0.3)
+        run.command(40001)
+        if run.finish() != 0:
+            print("MISMATCH mascot: EXIT did not close it (exit code %r)" % run.app.proc.returncode)
+            bad += 1
+        saved = run.ini.read_text(encoding="utf-16")
+        if not re.search(r"\[mascot\][^\[]*?type=0[^\[]*?action=0", saved, re.S):
+            print("MISMATCH mascot: the settings after the menu are %r" % saved)
+            bad += 1
+    if dropped != 48:
+        print("MISMATCH mascot: %d noise specks gone over the 48 frames, not 48" % dropped)
+        bad += 1
+    print("mascot_exact: %d frames checked (%d noise specks gone), %d mismatch(es)" % (frames, dropped, bad))
+    return bad
+
+
+@register("mascot_shots")
+def case_mascot_shots(_):
+    """The mascot as the system shows it.  Every frame of both airframes, magnified x3; four frames at
+    150 % and 200 %, magnified; a flight as it ran live on the private desktop (33 ms ticks, mouse
+    mode); four recorded flights drawn where the app put the window at every third tick; the tray menu
+    in the three languages, with the airframe and the behaviour chosen marked."""
+    bad = 0
+    table = mascot_frame_table()
+    names = ("Super Sylph", "Mave")
+    for airframe in range(2):
+        items = []
+        for slot in range(24):
+            frame = mascot_hold(airframe, slot)[0]
+            items.append(("slot %d = BMP %d (dir %d, bank %d)" % (slot, table[(airframe, slot)][0], slot % 8, slot // 8),
+                          zoom(frame, 0, 0, frame.w, frame.h, 3)))
+        sheet(items, OUT / ("mascot/frames_%s.png" % ("sylph" if airframe == 0 else "mave")), columns=6, cell=(372, 392),
+              title="%s: the 24 frames as the app composes them, x3 (slot = direction + 8 * bank)" % names[airframe])
+    for scale, factor in (("1.5", 2), ("2", 1)):
+        items = []
+        for airframe, slot in ((0, 0), (0, 9), (0, 20), (1, 3), (1, 13), (1, 22)):
+            frame = mascot_hold(airframe, slot, scale)[0]
+            items.append(("%s, slot %d at %s" % (names[airframe], slot, scale), zoom(frame, 0, 0, frame.w, frame.h, factor)))
+        cell = (max(s.w for _c, s in items) + 12, max(s.h for _c, s in items) + 34)
+        sheet(items, OUT / ("mascot/scale_%s.png" % scale.replace(".", "_")), columns=3, cell=cell,
+              title="at %s: what a higher-DPI monitor shows (the window is resampled whole)" % scale)
+    # live: mouse mode, the real timer (the app writes its frame to the dump after every tick that moves it)
+    shots, seen = [], None
+    with MascotRun() as run:
+        start = time.time()
+        end = start + 1.6
+        while time.time() < end and len(shots) < 8:
+            try:
+                surf = from_dump(run.dump)
+            except (ValueError, OSError):
+                surf = None
+            if surf is not None and surf.serial != seen:
+                seen = surf.serial
+                rect = run.rect()
+                shots.append(("%.2fs: window at %d,%d" % (time.time() - start, rect[0], rect[1]),
+                              zoom(surf, 0, 0, surf.w, surf.h, 2)))
+            time.sleep(0.12)
+    if len(shots) < 6:
+        print("MISMATCH mascot live: only %d moving ticks captured in 1.6 s" % len(shots))
+        bad += 1
+    sheet(shots, OUT / "mascot/live.png", columns=4, cell=(262, 282),
+          title="as it ran on the private desktop: mouse mode, 33 ms ticks, one capture every 120 ms, x2")
+    # recorded flights, drawn where the app put the window
+    states = mascot_recorded()
+    for name, screen in (("still", (1920, 1080)), ("jumps", (1920, 1080)), ("hover", (1920, 1080)),
+                         ("windows", (1920, 1080)), ("long_haul", (7680, 4320))):
+        save_png(OUT / ("mascot/trail_%s.png" % name), mascot_trail(states, name, screen))
+    print("wrote mascot/frames_*.png, mascot/scale_*.png, mascot/live.png, mascot/trail_*.png")
+    # the tray menu in three languages, the airframe and the behaviour chosen marked
+    for lang in ("ja", "zh", "en"):
+        for type_, action in ((0, 0), (1, 1)):
+            name = "mascot/menu_%s_t%d_a%d" % (lang, type_, action)
+            folder = OUT / name
+            (folder / "settings").mkdir(parents=True, exist_ok=True)
+            ini = folder / "settings" / "yukikaze.ini"
+            assert kernel32.WritePrivateProfileStringW("mascot", "type", str(type_), str(ini))
+            assert kernel32.WritePrivateProfileStringW("mascot", "action", str(action), str(ini))
+            run_case(name, ["--accessory", "mascot", "--scale", "1", "--settings-dir", "settings", "--lang", lang],
+                     menu=True, settle=0.2)
+            items = mascot_menu_items(folder / "settings" / "log-mascot.txt")
+            popups = set(p for p, _ty, _i, _s, _t in items if any(q.startswith(p + ".") for q, *_rest in items))
+            lines = ["%s%-5s %-9s %s %s" % (
+                "    " * path.count("."),
+                "popup" if path in popups else ("radio" if ty == 0x0200 else ("bar" if ty == 0x0800 else "item")),
+                "" if path in popups else "id=%-6d" % i, "(o)" if s & 8 else "   ", t)
+                     for path, ty, i, s, t in items]
+            save_png(folder / "menu.png", text_surface(lines, width=480))
+            texts = MASCOT_TEXTS[lang]
+            want = [("0", 0x0000, None, 0, texts[0]), ("0.0", 0x0200, 40006, 8 if type_ == 0 else 0, texts[1]),
+                    ("0.1", 0x0200, 40007, 8 if type_ == 1 else 0, texts[2]), ("1", 0x0000, None, 0, texts[3]),
+                    ("1.0", 0x0200, 40002, 8 if action == 0 else 0, texts[4]),
+                    ("1.1", 0x0200, 40003, 8 if action == 1 else 0, texts[5]),
+                    ("2", 0x0800, 0, 3, "-"), ("3", 0x0000, 40001, 0, texts[6])]     # (a separator: the system reports it disabled, 3)
+            # (a popup's id is whatever handle the system gave its submenu: not compared)
+            same = len(items) == len(want) and all(
+                (p, ty, s, t) == (wp, wty, ws, wt) and (wid is None or i == wid)
+                for (p, ty, i, s, t), (wp, wty, wid, ws, wt) in zip(items, want))
+            if not same:
+                print("MISMATCH mascot menu (%s, airframe %d, behaviour %d): got %s" % (lang, type_, action, items))
+                bad += 1
     return bad
 
 
