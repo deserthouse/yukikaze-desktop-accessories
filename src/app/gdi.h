@@ -125,7 +125,9 @@ bool fill_polygon(Bitmap32& dst, const POINT* pts, int count, uint32_t premul);
 
 // ---------------------------------------------------------------- resource loading
 // key: CLR_INVALID = opaque everywhere, CLR_DEFAULT = take pixel (0,0), otherwise an exact colour to drop.
-bool load_bitmap(Bitmap32& out, int res_id, COLORREF key);
+// keep_specks: keep isolated opaque specks inside the key colour instead of dropping them all as noise;
+// a pixel close to the key colour itself is noise either way and goes.
+bool load_bitmap(Bitmap32& out, int res_id, COLORREF key, bool keep_specks = false);
 // sprite + separate mask resource (the original's SRCAND/SRCPAINT pairs): mask black = opaque.
 bool load_masked_bitmap(Bitmap32& out, int sprite_id, int mask_id);
 HICON load_icon(int res_id, int size);
@@ -161,7 +163,8 @@ void draw_to_hdc(HDC hdc, const Bitmap32& src, int x, int y);
 // A composed frame with its real alpha for the screenshot harness: "YKD1" + u32 width + u32 height +
 // width*height premultiplied BGRA pixels, top-down, then a u32 serial that counts the frames written
 // in this process.  Written to a temporary file and renamed, so a reader never sees a half-written
-// frame.  -> false if the file could not be written whole.
+// frame; a reader holding the file when it is renamed has the rename retried until it lets go.
+// -> false if the file could not be written whole.
 bool write_frame_dump(const wchar_t* path, const Bitmap32& frame);
 
 }  // namespace gdi

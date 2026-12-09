@@ -226,7 +226,7 @@ bool any_alpha(const uint32_t* p, size_t n) {
 
 }  // namespace
 
-bool load_bitmap(Bitmap32& out, int res_id, COLORREF key) {
+bool load_bitmap(Bitmap32& out, int res_id, COLORREF key, bool keep_specks) {
     int w = 0, h = 0;
     void* bits = NULL;
     HBITMAP tmp = load_as_32bpp(res_id, w, h, bits);
@@ -263,24 +263,41 @@ bool load_bitmap(Bitmap32& out, int res_id, COLORREF key) {
             else
                 dst[i] = 0xFF000000 | (p & 0xFFFFFF);
         }
-        // Isolated opaque specks inside the key colour (JPEG noise in the 2003 art): invisible single
-        // pixels at 100 %, but halos once the sprite is enlarged for a higher DPI.
+        // Isolated opaque specks inside the key colour (noise in the 2003 art): invisible single pixels
+        // at 100 %, but halos once the sprite is enlarged for a higher DPI.  keep_specks: art whose specks
+        // are its own - the mascot's planes trail exhaust - keeps them; a pixel close to the key colour
+        // itself is the key colour left in the art, whatever it touches, and goes.
         std::vector<uint32_t> copy(dst, dst + n);
+        const bool keyed = key != CLR_INVALID;
         for (int y = 0; y < h; y++) {
             for (int x = 0; x < w; x++) {
                 const size_t i = static_cast<size_t>(y) * w + x;
-                if (!copy[i])
+                const uint32_t p = copy[i];
+                if (!p)
                     continue;
-                int neighbours = 0;
-                for (int dy = -1; dy <= 1; dy++) {
-                    for (int dx = -1; dx <= 1; dx++) {
-                        const int nx = x + dx, ny = y + dy;
-                        if ((dx || dy) && nx >= 0 && ny >= 0 && nx < w && ny < h && copy[static_cast<size_t>(ny) * w + nx])
-                            neighbours++;
-                    }
+                bool noise = false;
+                if (keyed && keep_specks) {           // within 64 of the key colour in every channel
+                    const uint32_t q = key_pixel;
+                    const int reach = 64;
+                    const int dr = static_cast<int>((p >> 16) & 0xFF) - static_cast<int>((q >> 16) & 0xFF);
+                    const int dg = static_cast<int>((p >> 8) & 0xFF) - static_cast<int>((q >> 8) & 0xFF);
+                    const int db = static_cast<int>(p & 0xFF) - static_cast<int>(q & 0xFF);
+                    noise = dr <= reach && dr >= -reach && dg <= reach && dg >= -reach && db <= reach && db >= -reach;
                 }
-                if (neighbours <= 1)
+                if (noise)
                     dst[i] = 0;
+                else if (!keep_specks) {
+                    int neighbours = 0;
+                    for (int dy = -1; dy <= 1; dy++) {
+                        for (int dx = -1; dx <= 1; dx++) {
+                            const int nx = x + dx, ny = y + dy;
+                            if ((dx || dy) && nx >= 0 && ny >= 0 && nx < w && ny < h && copy[static_cast<size_t>(ny) * w + nx])
+                                neighbours++;
+                        }
+                    }
+                    if (neighbours <= 1)
+                        dst[i] = 0;
+                }
             }
         }
     }
@@ -520,7 +537,20 @@ bool write_frame_dump(const wchar_t* path, const Bitmap32& frame) {
               && fwrite(frame.bytes(), 4, static_cast<size_t>(w) * h, f) == static_cast<size_t>(w) * h
               && fwrite(&s, 4, 1, f) == 1;
     ok = (fclose(f) == 0) && ok;
-    return ok && MoveFileExW(part.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    if (!ok)
+        return false;
+    // The screenshot harness reads the file while the app goes on replacing it, and a reader holding
+    // it - or opening it at the instant of the rename - has the replacing rename refused (measured with
+    // a reader that shares delete: 2681 of 80000 renames).  A frame lost here would leave the harness
+    // pairing the frame before with the state written after the new one: try again.  (Measured the
+    // same way with the writer retrying a millisecond later: 40000 renames, none lost, at most 4 tries.)
+    for (int attempt = 0;; attempt++) {
+        if (MoveFileExW(part.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0)
+            return true;
+        if (attempt >= 200)
+            return false;
+        Sleep(5);
+    }
 }
 
 }  // namespace gdi

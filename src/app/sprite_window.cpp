@@ -14,6 +14,29 @@ std::wstring UserObjectName(HANDLE handle) {
 
 const UINT_PTR kQuitTimer = 0x7FFF;      // reserved timer id: --quit-after
 const UINT kTrayId = 1;
+
+// What a menu holds, item by item and submenus included, for the log ("menu item 0.1: ...").
+void LogMenuItems(HMENU menu, const wchar_t* path) {
+    const int count = GetMenuItemCount(menu);
+    for (int i = 0; i < count; i++) {
+        MENUITEMINFOW mi;
+        memset(&mi, 0, sizeof(mi));
+        mi.cbSize = sizeof(mi);
+        mi.fMask = MIIM_FTYPE | MIIM_ID | MIIM_STRING | MIIM_STATE | MIIM_SUBMENU;
+        wchar_t text[128] = { 0 };
+        mi.dwTypeData = text;
+        mi.cch = 127;
+        if (!GetMenuItemInfoW(menu, i, TRUE, &mi))
+            continue;
+        app::Log(L"menu item %s%d: type=0x%04x id=%d state=0x%04x text=\"%s\"", path, i, mi.fType, mi.wID, mi.fState,
+                 mi.fType == MFT_SEPARATOR ? L"-" : text);
+        if (mi.hSubMenu) {
+            wchar_t child[64];
+            swprintf(child, L"%s%d.", path, i);
+            LogMenuItems(mi.hSubMenu, child);
+        }
+    }
+}
 }
 
 SpriteWindow::SpriteWindow()
@@ -299,24 +322,13 @@ void SpriteWindow::PopupMenu(POINT screen) {
     POINT pt = screen;
     OnBuildMenu(menu.get(), pt);
     const int count = GetMenuItemCount(menu.get());
-    if (app::opt().show == L"menu")
+    if (app::opt().show == L"menu") {
         app::Log(L"popup menu built: %d items (error %lu)", count, GetLastError());
+        LogMenuItems(menu.get(), L"");        // screenshot harness: a private desktop has no foreground
+        return;                               // window, so the popup could never open
+    }
     if (count <= 0)
         return;
-    if (app::opt().show == L"menu") {           // screenshot harness: a private desktop has no foreground
-        for (int i = 0; i < count; i++) {       // window, so the popup could never open
-            MENUITEMINFOW mi;
-            memset(&mi, 0, sizeof(mi));
-            mi.cbSize = sizeof(mi);
-            mi.fMask = MIIM_FTYPE | MIIM_ID | MIIM_STRING | MIIM_STATE;
-            wchar_t text[128] = { 0 };
-            mi.dwTypeData = text;
-            mi.cch = 127;
-            if (GetMenuItemInfoW(menu.get(), i, TRUE, &mi))
-                app::Log(L"menu item %d: type=0x%04x id=%d state=0x%04x text=\"%s\"", i, mi.fType, mi.wID, mi.fState, mi.fType == MFT_SEPARATOR ? L"-" : text);
-        }
-        return;
-    }
     SetForegroundWindow(hwnd_);                     // lets the menu close when the user clicks outside
     TrackPopupMenu(menu.get(), TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, hwnd_, NULL);
     PostMessageW(hwnd_, WM_NULL, 0, 0);
