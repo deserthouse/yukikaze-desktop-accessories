@@ -3245,6 +3245,23 @@ def forget_password(target):
     return advapi32.CredDeleteW(target, 1, 0) != 0
 
 
+MAIL_TEST_ACCOUNTS = ("yk", "yk2", "bunny", "yukikaze")     # the accounts of the tests' own, never a user's
+
+
+def mail_credentials_left():
+    """The targets under which the tests' own accounts are still kept in the Credential Manager: a flow's
+    OK can have the checker keep a password under a name the flow did not write itself, and that name has
+    to be forgotten too."""
+    listing = subprocess.run(["cmdkey", "/list"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE).stdout.decode(
+        "mbcs", "replace")
+    found = []
+    for line in listing.splitlines():
+        m = re.search(r"target=(YukikazeDesktop/mailcheck/\S+)", line)
+        if m and m.group(1).rsplit("/", 1)[-1] in MAIL_TEST_ACCOUNTS:
+            found.append(m.group(1))
+    return sorted(found)
+
+
 class CountServer:
     """A mail server of the harness's own on 127.0.0.1, in the clear: POP3, or IMAP where `kind` says
     "imap", answering what `count` says at the time - or, where `mode` is "refuse", refusing the password,
@@ -3863,6 +3880,12 @@ def case_mail_shots(_):
     sheet(items, OUT / "mailcheck/settings_dialogs.png", columns=3, cell=cell,
           title="The mail checker's settings dialog, ja / zh / en (PrintWindow)")
     print("wrote mailcheck/menu_*.png, mailcheck/settings_dialogs.png")
+    left = mail_credentials_left()
+    if left:
+        print("MISMATCH mail checker: the tests' credentials are still kept: %s" % left)
+        bad += len(left)
+        for target in left:
+            forget_password(target)
     return bad
 
 
@@ -4128,6 +4151,11 @@ def case_mail_flow(_):
         for target in kept:
             forget_password(target)
         server.close()
+    left = mail_credentials_left()
+    if left:
+        fail("the tests' credentials are still kept: %s" % left)
+        for target in left:
+            forget_password(target)                     # the machine is left as it was found, all the same
     print("mail_flow: %d mismatch(es)" % len(said))
     return len(said)
 
@@ -4180,6 +4208,9 @@ def mail_flow_dialog(server, ports, silent, ja, fail, started, kept):
         saved = [r for r in run.wait_log(lambda r: r[:2] == ("other", "saved")) if r[:2] == ("other", "saved")][-1][2]
         if run.get(dlg, "interval").strip() != "7" or "interval=7 " not in saved:
             fail("after the box: the edit shows %r, and what OK kept says %r" % (run.get(dlg, "interval"), saved))
+        # (that OK kept the settings as they stood - POP3 over STARTTLS, so the protocol's own port, 110 -
+        #  and the password with them under that server, port and account: a name of the test's own, to forget)
+        kept.append(mail_target("127.0.0.1", 110, "bunny"))
     finally:
         run.close()                                  # (each part a run of its own: 20 seconds is all a run has)
     # what is wanting is said, and nothing kept
