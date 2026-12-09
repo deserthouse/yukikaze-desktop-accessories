@@ -683,16 +683,17 @@ def post_steps(hwnd, steps, pause=0.12, scale=1.0):
         time.sleep(pause)
 
 
-def calendar_session(variant, today, steps=(), scale="1", extra=(), settle=0.3):
+def calendar_session(variant, today, steps=(), scale="1", extra=(), settle=0.3, lang="ja"):
     """Runs the calendar on its private desktop with "today" pinned to `today` (year, month, day),
     posts mouse `steps` to its window and returns the last frame the app composed.
 
-    steps: [("click", x, y) | ("down", x, y) | ("up", x, y)] with logical client coordinates (scale 1)."""
+    steps: [("click", x, y) | ("down", x, y) | ("up", x, y)] with logical client coordinates (scale 1).
+    lang: the UI language - it decides which art the calendar shows, so it is always said."""
     folder = OUT / "calendar" / ("session_%d" % (time.time_ns() & 0x7FFFFFFF))
     folder.mkdir(parents=True, exist_ok=True)
     dump = folder / "frame.ykd"
     app = App(["--accessory", "calendar%d" % variant, "--time", calendar_date(today), "--pos", "100,100", "--scale", str(scale),
-               "--settings-dir", "settings"] + list(extra) + ["--dump", str(dump)], cwd=folder)
+               "--settings-dir", "settings", "--lang", lang] + list(extra) + ["--dump", str(dump)], cwd=folder)
     try:
         hwnd = app.wait_windows(1)[0]
         time.sleep(settle)
@@ -752,12 +753,18 @@ def keyed_frame(module, res_id):
     return [[None if c == key else c for c in row] for row in plate]
 
 
-def blit_into(frame, module, b):
+# The calendars' plate (101) and plaque sheet (103) as exported again with their English words in
+# Chinese, for the Simplified Chinese UI (tools/localize_calendar.py): the blit plans name the
+# originals' ids, the Chinese UI draws the same plans from these.
+CHINESE_BMP = {101: 301, 103: 303}
+
+
+def blit_into(frame, module, b, chinese=False):
     """One blit (x, y, w, h, bmp, sx, sy, rop) of a recorded plan, applied to the exported bitmap with the
     same raster operation, clipped as GDI clips it: outside the frame's keyed region and outside the
-    source nothing changes."""
+    source nothing changes.  `chinese`: the plate and the plaque sheet are the Chinese exports."""
     x, y, w, h, bmp, sx, sy, rop = b
-    src = exported_bmp(module, bmp)
+    src = exported_bmp(module, CHINESE_BMP.get(bmp, bmp) if chinese else bmp)
     height, width = len(frame), len(frame[0])
     for j in range(h):
         for i in range(w):
@@ -781,20 +788,21 @@ def frame_rows(frame):
     return len(frame[0]), len(frame), [[(c[2], c[1], c[0], 255) if c else (0, 0, 0, 0) for c in row] for row in frame]
 
 
-def calendar_reference(variant, plan, pressed=()):
+def calendar_reference(variant, plan, pressed=(), chinese=False):
     """The ORIGINAL's month window for one recorded paint plan: the blits applied to the exported
     bitmaps with the same raster operations - everything outside the plate's key stays transparent,
     as the original's window region had it - and the five buttons (the given ids pressed) on top.
+    `chinese`: the same plan drawn from the Chinese exports of the plate and the plaque sheet.
     -> (w, h, rows of (b, g, r, a))."""
     module = "calendar%d" % variant
     oracle = calendar_oracle(variant)
-    frame = keyed_frame(module, 101)
+    frame = keyed_frame(module, CHINESE_BMP.get(101, 101) if chinese else 101)
     for b in plan:
-        blit_into(frame, module, b)
+        blit_into(frame, module, b, chinese)
     buttons = calendar_buttons(variant)
     for ctl_id, (x, y, _w, _h) in sorted(buttons.items()):
         for b in oracle.draw_item(ctl_id, ctl_id in pressed):
-            blit_into(frame, module, (x + b.x, y + b.y, b.w, b.h, b.bmp, b.sx, b.sy, b.rop))
+            blit_into(frame, module, (x + b.x, y + b.y, b.w, b.h, b.bmp, b.sx, b.sy, b.rop), chinese)
     return frame_rows(frame)
 
 
@@ -834,7 +842,18 @@ def calendar_plans():
 DIGIT_PITCH = {1: (20, 16), 2: (15, 12)}        # day number cell pitch in BMP102, logical pixels
 
 
-def calendar_app_frame(variant, month, today, selected=None, hold=None):
+def oracle_paint_plan(variant, month, today):
+    """The ORIGINAL's paint plan for any month - asked of the emulator on the spot, where the recorded
+    vectors do not go - in the form the recorded ones are read: [(x, y, w, h, bmp, sx, sy, rop)]."""
+    oracle = calendar_oracle(variant)
+    assert oracle.show(*month), (variant, month)
+    oracle.set_today(*today)
+    plan = [b for b in oracle.paint() if b.bmp is not None]
+    assert not oracle.gdi.out_of_bounds and not oracle.gdi.odd, (variant, month)
+    return [tuple(int(getattr(b, f)) for f in ("x", "y", "w", "h", "bmp", "sx", "sy")) + (b.rop,) for b in plan]
+
+
+def calendar_app_frame(variant, month, today, selected=None, hold=None, lang="ja"):
     """The app's composed frame with `month` shown, "today" pinned to `today`, the day `selected`
     (year, month, day) clicked - in the month it belongs to, then walked away from if need be - and
     the button `hold` (id) still pressed at the end."""
@@ -848,7 +867,7 @@ def calendar_app_frame(variant, month, today, selected=None, hold=None):
         steps += month_walk(buttons, selected[:2], month)
     if hold is not None:
         steps.append(("down",) + centre(buttons[hold]))
-    return calendar_session(variant, today, steps)
+    return calendar_session(variant, today, steps, lang=lang)
 
 
 def compare_frame(got, w, h, rows, what):
@@ -868,6 +887,9 @@ def case_calendar_exact(_):
     """Pixel-for-pixel: the app's composed frame against the original's recorded paint plans (every
     month, today and selection state the golden vectors hold) and against the five buttons pressed.
     The app is driven through its real buttons and day cells by posted mouse messages.
+    The same plans are then asked of the Simplified Chinese UI, whose plate and plaque sheet are the
+    Chinese exports (the reference is built from those the same way), and of the English UI, which
+    shows the originals' art like the Japanese one.
     Needs the originals + unicorn.  Returns the number of differing pixels (0 = pass)."""
     try:
         import unicorn  # noqa: F401
@@ -878,13 +900,23 @@ def case_calendar_exact(_):
         print("SKIP calendar_exact: originals not available")
         return 0
     plans, corrected = calendar_plans()
-    bad_total = frames = 0
+    bad_total = frames = chinese = 0
     for variant, month, today, selected, plan in plans:
         got = calendar_app_frame(variant, month, today, selected)
         w, h, rows = calendar_reference(variant, plan)
         bad_total += compare_frame(got, w, h, rows, "calendar%d %04d-%02d today %s selected %s" % (
             variant, month[0], month[1], "-".join(map(str, today)), "-".join(map(str, selected or ()))))
         frames += 1
+    # every month's plaque, once per calendar, in Simplified Chinese: the plan asked of the emulator on
+    # the spot (the recorded vectors hold seven months), the reference built from the Chinese exports
+    for variant in (1, 2):
+        for m in range(1, 13):
+            month, today = (2003, m), (2003, m, 15)
+            got = calendar_app_frame(variant, month, today, lang="zh")
+            w, h, rows = calendar_reference(variant, oracle_paint_plan(variant, month, today), chinese=True)
+            bad_total += compare_frame(got, w, h, rows, "zh calendar%d %04d-%02d" % (variant, 2003, m))
+            frames += 1
+            chinese += 1
     for variant in (1, 2):
         plain = [plan for v, m, t, s, plan in plans if v == variant and m == (2003, 2) and t == (2003, 2, 23)][0]
         for ctl_id in BUTTON_IDS:
@@ -892,8 +924,17 @@ def case_calendar_exact(_):
             w, h, rows = calendar_reference(variant, plain, pressed=(ctl_id,))
             bad_total += compare_frame(got, w, h, rows, "calendar%d button %d pressed" % (variant, ctl_id))
             frames += 1
-    print("calendar_exact: %d frames compared pixel by pixel (%d with the original's missed 6 May corrected), "
-          "%d differing pixels" % (frames, corrected, bad_total))
+        got = calendar_app_frame(variant, (2003, 2), (2003, 2, 23), hold=BUTTON_IDS[0], lang="zh")
+        w, h, rows = calendar_reference(variant, plain, pressed=(BUTTON_IDS[0],), chinese=True)
+        bad_total += compare_frame(got, w, h, rows, "zh calendar%d button %d pressed" % (variant, BUTTON_IDS[0]))
+        frames += 1
+        chinese += 1
+        got = calendar_app_frame(variant, (2003, 2), (2003, 2, 23), lang="en")
+        w, h, rows = calendar_reference(variant, plain)
+        bad_total += compare_frame(got, w, h, rows, "en calendar%d 2003-02" % variant)
+        frames += 1
+    print("calendar_exact: %d frames compared pixel by pixel (%d in Simplified Chinese, %d with the original's "
+          "missed 6 May corrected), %d differing pixels" % (frames, chinese, corrected, bad_total))
     return bad_total
 
 
@@ -952,6 +993,29 @@ def case_calendar_dialogs(_):
                   run_case("calendar/menu_" + lang, ["--accessory", "calendar1"] + BASE + ["--scale", "1", "--lang", lang], menu=True)
                   if "menu" in c]
     sheet(items, OUT / "calendar_dialogs.png", columns=1, cell=(600, 160), title="CALENDAR menu: ja / zh / en")
+
+
+@register("calendar_langs")
+def case_calendar_langs(_):
+    """The two calendars in the three UI languages, as the app shows them on 2026-12-09: at 1:1 in one
+    sheet; then x3 each, and at scale 1.5 in Chinese (x2: the same size on the sheet).  The plate's
+    weekday header and the month plaque are the originals' English art under ja / en and the Chinese
+    exports under zh."""
+    frames = {}
+    for variant in (1, 2):
+        for lang in ("ja", "zh", "en"):
+            frames[(variant, lang)] = calendar_session(variant, (2026, 12, 9), lang=lang)
+        frames[(variant, "zh1.5")] = calendar_session(variant, (2026, 12, 9), scale="1.5", lang="zh")
+    langs = ("ja", "zh", "en")
+    sheet([("CALENDAR%d %s" % (v, lang), frames[(v, lang)]) for v in (1, 2) for lang in langs],
+          OUT / "calendar_langs.png", columns=3, cell=(230, 260),
+          title="CALENDAR1 (top) and CALENDAR2 (bottom): ja / zh / en, 2026-12-09")
+    for variant in (1, 2):
+        w, h = frames[(variant, "ja")].w, frames[(variant, "ja")].h
+        big = [("CALENDAR%d %s x3" % (variant, lang), zoom(frames[(variant, lang)], 0, 0, w, h, 3)) for lang in langs]
+        big.append(("CALENDAR%d zh at scale 1.5, x2" % variant, zoom(frames[(variant, "zh1.5")], 0, 0, w * 3 // 2, h * 3 // 2, 2)))
+        sheet(big, OUT / ("calendar_langs_zoom_v%d.png" % variant), columns=4, cell=(w * 3 + 24, h * 3 + 44),
+              title="CALENDAR%d: ja / zh / en x3, and zh at scale 1.5" % variant)
 
 
 # ------------------------------------------------------------------ the memo pad
