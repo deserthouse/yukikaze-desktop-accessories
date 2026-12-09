@@ -158,7 +158,9 @@ def test_gdi_out_of_bounds():
 def test_image_files():
     """The photo stands' picture reading (src/app/image_file, through the Windows Imaging Component)
     against pictures made from nothing: BMP, PNG and JPEG; a JPEG turned by the EXIF orientation stored
-    in it; transparent pixels on white; nothing enlarged, nothing that is no picture accepted."""
+    in it; transparent pixels on white; nothing enlarged, nothing that is no picture accepted.  And
+    against pictures as another encoder writes them (tests/real_pictures.ps1: GDI+), with what GDI+
+    itself reads back from them."""
     sys.path.insert(0, str(ROOT / "tests"))
     import pictures
     folder = OUT / "pictures"
@@ -168,6 +170,15 @@ def test_image_files():
                                          " ".join("%d,%d,%d" % c for row in rows for c in row)))
     spec = folder / "spec.txt"
     spec.write_text("\n".join(lines) + "\n", encoding="ascii", newline="\n")
+    # (the second argument lends the script an EXIF property; turn6.jpg is one pictures.make wrote)
+    for stale in folder.glob("gdiplus.*"):                  # an earlier run's files must not stand in for new ones
+        stale.unlink()
+    ps = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                         str(ROOT / "tests" / "real_pictures.ps1"), str(folder), str(folder / "turn6.jpg")],
+                        cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    ps_out = ps.stdout.decode("mbcs", "replace").strip()
+    if ps.returncode != 0 or not (folder / "raw.txt").exists():
+        return "FAIL", "tests/real_pictures.ps1 failed:\n" + ps_out
     bin_dir, inc_dir, env = toolchain_env()
     built = console_exe(bin_dir, env, "image_file_runner",
                         ["tests/image_file_runner.cpp", "src/app/image_file.cpp", "src/app/gdi.cpp", "src/app/app.cpp",

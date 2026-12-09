@@ -2050,6 +2050,464 @@ def case_calc_shots(_):
     return bad
 
 
+# ------------------------------------------------------------------ photo stands
+WM_COMMAND = 0x0111
+PHOTO_LINE = re.compile(r'photostand: style=(\d) picture=(\d) (\d+)x(\d+) at (-?\d+),(-?\d+) file="([^"]*)" plate=(\d)')
+PHOTO_MENU = {40001: "pick", 40002: "frame0", 40003: "frame1", 40004: "frame2", 40005: "exit"}
+PHOTO_TEXTS = {
+    "ja": ["画像選択", "フレーム１", "フレーム２", "フレーム３", "終了"],           # the originals' menu, verbatim
+    "zh": ["选择图片...", "相框 1", "相框 2", "相框 3", "退出"],
+    "en": ["Choose a picture...", "Frame 1", "Frame 2", "Frame 3", "Exit"],
+}
+PHOTO_PICTURES = OUT / "photo" / "pictures"         # test pictures, made once
+_photo_oracles = {}
+_photo_pictures = None
+_ti(kernel32.WritePrivateProfileStringW, wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR)
+
+
+def tests_path():
+    """tests/ importable (pictures: the picture writers)."""
+    if str(ROOT / "tests") not in sys.path:
+        sys.path.insert(0, str(ROOT / "tests"))
+
+
+def photo_oracle(variant):
+    """The original PHOTOSTAND<variant> with its window procedure interpreted by tools/emu.py."""
+    tools_path()
+    from emu import PhotoStandOracle
+    if variant not in _photo_oracles:
+        _photo_oracles[variant] = PhotoStandOracle(variant)
+    return _photo_oracles[variant]
+
+
+def photo_log_states(path):
+    """The app's account of its frame, one dict per composed frame, from its log."""
+    states = []
+    if path.exists():
+        for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            m = PHOTO_LINE.search(line)
+            if m:
+                states.append({"style": int(m.group(1)), "picture": int(m.group(2)), "w": int(m.group(3)),
+                               "h": int(m.group(4)), "x": int(m.group(5)), "y": int(m.group(6)), "file": m.group(7),
+                               "plate": int(m.group(8))})
+    return states
+
+
+def photo_session(variant, steps=(), scale="1", lang="ja", picture=None, style=None, extra=(), pause=0.12,
+                  ini=None):
+    """Runs a photo stand on its private desktop, posts `steps` to its window and returns
+    [(frame, state)] - before the first step and after every one: the frame it composed and its own
+    account of it (the last line of its log by then); (None, None) where a step closed it.
+
+    picture: the file "--show picture=<path>" starts it with; style: the frame last chosen, written to
+    the stand's settings before it starts (None: nothing written - the default frame).
+    steps: ("down", x, y) | ("move", x, y) | ("up", x, y) | ("click", x, y) | ("cmd", menu id) | ("wait", seconds),
+    in logical pixels.  ini: a list - the stand's settings file as it stands when the session ends is
+    appended to it."""
+    folder = OUT / "photo" / ("session_%d" % (time.time_ns() & 0x7FFFFFFF))
+    (folder / "settings").mkdir(parents=True, exist_ok=True)
+    if style is not None:
+        assert kernel32.WritePrivateProfileStringW("photostand%d" % variant, "type", str(style),
+                                                   str(folder / "settings" / "yukikaze.ini"))
+    dump, log = folder / "frame.ykd", folder / "settings" / ("log-photostand%d.txt" % variant)
+    args = ["--accessory", "photostand%d" % variant, "--pos", "100,100", "--scale", str(scale),
+            "--settings-dir", "settings", "--lang", lang] + (["--show", "picture=" + str(picture)] if picture else [])
+    app = App(args + list(extra) + ["--dump", str(dump)], cwd=folder)
+    out = []
+    try:
+        hwnd = app.wait_windows(1)[0]
+        time.sleep(pause)
+        factor = float(scale)
+
+        def post(msg, x, y, wparam=0):
+            user32.PostMessageW(hwnd, msg, wparam,
+                                ((int(round(y * factor)) & 0xFFFF) << 16) | (int(round(x * factor)) & 0xFFFF))
+        for step in [("wait", 0)] + list(steps):
+            kind = step[0]
+            if kind == "cmd":
+                user32.PostMessageW(hwnd, WM_COMMAND, step[1], 0)
+            elif kind in ("click", "down", "move", "up"):
+                x, y = step[1], step[2]
+                if kind == "click":
+                    post(WM_LBUTTONDOWN, x, y, MK_LBUTTON)
+                    time.sleep(pause)
+                    post(WM_LBUTTONUP, x, y)
+                else:
+                    post({"down": WM_LBUTTONDOWN, "up": WM_LBUTTONUP, "move": WM_MOUSEMOVE}[kind], x, y,
+                         MK_LBUTTON if kind == "down" else 0)
+            time.sleep(step[1] if kind == "wait" else pause)
+            if kind == "click" and (app.proc.poll() is not None or _photo_window_gone(app)):
+                out.append((None, None))                # EXIT: the stand closed itself
+                break
+            states = photo_log_states(log)
+            out.append((wait_dump(dump), states[-1] if states else None))
+    finally:
+        app.close()
+    if ini is not None:
+        ini.append((folder / "settings" / "yukikaze.ini").read_text(encoding="utf-16"))
+    shutil.rmtree(folder, ignore_errors=True)          # everything is read: the session's scratch goes
+    return out
+
+
+def _photo_window_gone(app):
+    """True once the stand's process has ended on its own within a moment (a click on its EXIT plate)."""
+    try:
+        app.proc.wait(timeout=4)
+    except subprocess.TimeoutExpired:
+        return False
+    return app.proc.returncode == 0
+
+
+def photo_reference(variant, style, picture=None, pressed=False):
+    """The ORIGINAL's window with frame style `style`: its WM_PAINT run by the emulator - the back
+    buffer white, the four strips of the frame over it - the strips applied to the exported bitmaps,
+    and the EXIT plate's face (pressed or shown) on top.  `picture` = (w, h): a picture of that size
+    is in the plan, and its blit is returned too (its pixels are the remake's business: the originals
+    read BMP files only).
+    -> (w, h, rows of (b, g, r, a), the picture's blit or None)."""
+    oracle = photo_oracle(variant)
+    plan = [b for b in oracle.paint(style, picture) if b.bmp is not None]
+    w, h = oracle.size()
+    frame = [[(255, 255, 255)] * w for _ in range(h)]    # the original filled its back buffer white
+    module = "photostand%d" % variant
+    the_picture = None
+    for b in plan:
+        if b.bmp == oracle.PICTURE:
+            the_picture = b
+            continue
+        blit_into(frame, module, (b.x, b.y, b.w, b.h, b.bmp, b.sx, b.sy, b.rop))
+    px, py, pw, ph, _row = oracle.table()[style]        # the plate's window: its face is drawn in its own coordinates
+    for b in oracle.draw_item(style, pressed):
+        blit_into(frame, module, (px + b.x, py + b.y, b.w, b.h, b.bmp, b.sx, b.sy, b.rop))
+    w, h, rows = frame_rows(frame)
+    return w, h, rows, the_picture
+
+
+def photo_test_pictures():
+    """The pictures the photo stand cases show, made once (tests/pictures.py) into tests/out/shots/photo/pictures
+    and returned as [dict]: name, natural = (w, h) of the file, shown = (w, h) as seen (EXIF's turn taken
+    into account), kind, and what the stand must show in the picture's place:
+      "exact": pixel(x, y) -> (r, g, b), every pixel (lossless, at its own size);
+      "blocks": a grid of solid 8-pixel blocks, judged at their centres (lossy, or shrunk) - tolerance;
+      "alpha": transparent pixels white, opaque ones as they are."""
+    global _photo_pictures
+    if _photo_pictures is not None:
+        return _photo_pictures
+    tests_path()
+    import pictures
+    PHOTO_PICTURES.mkdir(parents=True, exist_ok=True)
+    out = []
+
+    def write(name, data, natural, kind, **what):
+        (PHOTO_PICTURES / name).write_bytes(data)
+        out.append(dict(name=name, natural=natural, shown=what.pop("shown", natural), kind=kind, **what))
+
+    for w, h in ((1, 1), (37, 23), (100, 100), (333, 111), (434, 334), (260, 200), (260, 100), (100, 200)):
+        write("ramp_%dx%d.bmp" % (w, h), pictures.bmp_bytes(w, h, lambda x, y: pictures.ramp(x, y, w, h)), (w, h),
+              "exact", pixel=lambda x, y, w=w, h=h: pictures.ramp(x, y, w, h))
+    write("ramp_200x150.png", pictures.png_bytes(200, 150, lambda x, y: pictures.ramp(x, y, 200, 150)), (200, 150),
+          "exact", pixel=lambda x, y: pictures.ramp(x, y, 200, 150))
+    # red with an alpha byte of 0: shown opaque red, as GDI always showed such a file
+    write("alpha_byte.bmp", pictures.bmp_bytes(40, 30, lambda x, y: (200, 30, 30, 0), alpha="byte"), (40, 30),
+          "exact", pixel=lambda x, y: (200, 30, 30))
+    # a grid larger than either opening: the stand shrinks it to fit
+    big = [[pictures.QUADRANTS[y % 2][x % 3] for x in range(64)] for y in range(48)]
+    write("big.bmp", pictures.bmp_bytes(512, 384, pictures.of_blocks(big)), (512, 384), "blocks", grid=big, tolerance=0)
+    write("big.jpg", pictures.jpeg_bytes(big), (512, 384), "blocks", grid=big, tolerance=6)
+    wide = [[pictures.QUADRANTS[y % 2][x % 3] for x in range(200)] for y in range(15)]
+    write("wide.png", pictures.png_bytes(1600, 120, pictures.of_blocks(wide)), (1600, 120), "blocks", grid=wide,
+          tolerance=6)                      # shrunk nearly four times over: block centres are no longer quite pure
+    # the same grid, stored with each of EXIF's eight orientations
+    for orientation in range(1, 9):
+        grid = pictures.shown(pictures.QUADRANTS, orientation)
+        write("turn%d.jpg" % orientation, pictures.jpeg_bytes(pictures.QUADRANTS, orientation),
+              (24, 16), "blocks", shown=(len(grid[0]) * 8, len(grid) * 8), grid=grid, tolerance=6)
+    (PHOTO_PICTURES / "alpha.png").write_bytes(pictures.png_bytes(32, 32, pictures.alpha_picture))
+    (PHOTO_PICTURES / "notpicture.txt").write_bytes(b"this is not a picture\n")
+    out.append(dict(name="alpha.png", natural=(32, 32), shown=(32, 32), kind="alpha"))
+    _photo_pictures = out
+    return out
+
+
+def photo_picture(name):
+    return next(p for p in photo_test_pictures() if p["name"] == name)
+
+
+def photo_compare(variant, style, frame, state, pic, what, pressed=False):
+    """The app's frame against the ORIGINAL's for frame style `style` - white, the strips, the plate -
+    with the picture where the app says it put it: at the original's own place while it fits the
+    opening, otherwise shrunk into it with its proportions kept.  Outside the picture every pixel must
+    be the original's; inside, what the picture's kind asks.  -> differing pixels (1, and a line, when
+    the app logged no state, or not the picture asked for)."""
+    if state is None:
+        print("MISMATCH %s: the app logged no state" % what)
+        return 1
+    w, h, rows, original = photo_reference(variant, style, (state["w"], state["h"]), pressed)
+    px, py, pw, ph = state["x"], state["y"], state["w"], state["h"]
+    ox, oy, ow, oh = photo_opening(variant)
+    sw, sh = pic["natural"]
+    fits = sw <= ow and sh <= oh
+    if fits:                                         # as the original placed it, at the size it is seen
+        placed = (pw, ph) == pic["shown"] and (px, py, pw, ph) == (original.x, original.y, original.w, original.h)
+    else:                                            # shrunk into the opening, no larger than it was, its proportions kept within a pixel
+        placed = (ox <= px and py >= oy and px + pw <= ox + ow and py + ph <= oy + oh and 0 < pw <= sw and 0 < ph <= sh
+                  and abs(pw * sh - ph * sw) < sw and (pw < sw or ph < sh))
+    if state["picture"] != 1 or state["style"] != style or not placed \
+            or not state["file"].replace("/", "\\").endswith(pic["name"]):
+        print("MISMATCH %s: the app says style=%d picture=%d %dx%d at %d,%d file=%r; wanted style %d, %s (%dx%d as "
+              "seen%s)" % (what, state["style"], state["picture"], pw, ph, px, py, state["file"], style, pic["name"],
+                           pic["shown"][0], pic["shown"][1], "" if fits else ", shrunk into %dx%d" % (ow, oh)))
+        return 1
+    got, ref = frame.bgra(), b"".join(bytes(p) for row in rows for p in row)
+
+    def differing(a, b):                             # pixels that differ in two equal stretches of raw BGRA
+        return sum(1 for i in range(0, len(a), 4) if a[i:i + 4] != b[i:i + 4])
+    bad = 0
+    for y in range(h):
+        r0 = y * w * 4
+        spans = [(0, w)] if not py <= y < py + ph else [(0, px), (px + pw, w)]
+        for x0, x1 in spans:
+            a, b = got[r0 + x0 * 4:r0 + x1 * 4], ref[r0 + x0 * 4:r0 + x1 * 4]
+            if a != b:
+                bad += differing(a, b)
+    # the picture itself, where the app says it is
+    kind, tol = pic["kind"], pic.get("tolerance", 0)
+    inside = 0
+    if kind == "alpha":                               # (b, g, r): the transparent half on white, the opaque pixels as they are
+        def seen(x, y):
+            return (255, 0, 0) if x >= 16 else ((0, 255, 0) if (x, y) == (8, 16) else (255, 255, 255))
+        for y in range(ph):
+            for x in range(pw):
+                p = got[((py + y) * w + px + x) * 4:((py + y) * w + px + x) * 4 + 4]
+                if p[:3] != bytes(seen(x, y)):
+                    inside += 1
+    elif kind == "exact":                             # every pixel of a lossless picture at its own size
+        for y in range(ph):
+            row = got[(py + y) * w * 4 + px * 4:(py + y) * w * 4 + (px + pw) * 4]
+            for x in range(pw):
+                if row[x * 4:x * 4 + 4] != bytes(reversed(pic["pixel"](x, y))) + b"\xff":
+                    inside += 1
+    elif min(pw / len(pic["grid"][0]), ph / len(pic["grid"])) >= 4:
+        # blocks: the centre of every one, at the size shown (still whole pixels of one colour)
+        cols, lines = len(pic["grid"][0]), len(pic["grid"])
+        for by in range(lines):
+            for bx in range(cols):
+                x, y = px + int(round((bx * 8 + 4) * pw / (cols * 8))), py + int(round((by * 8 + 4) * ph / (lines * 8)))
+                p = got[(y * w + x) * 4:(y * w + x) * 4 + 4]
+                if p[3] != 255 or any(abs(p[i] - want) > tol for i, want in enumerate(reversed(pic["grid"][by][bx]))):
+                    inside += 1
+    else:
+        # blocks shrunk so far that one is under four pixels wide: what must survive is the picture's
+        # coarse look - the mean colour of each of sixteen tiles, against the mean of what the file has there
+        grid, cols, lines, tiles = pic["grid"], len(pic["grid"][0]), len(pic["grid"]), 4
+        for ty in range(tiles):
+            for tx in range(tiles):
+                x0, x1, y0, y1 = px + tx * pw // tiles, px + (tx + 1) * pw // tiles, py + ty * ph // tiles, py + (ty + 1) * ph // tiles
+                mine = [0, 0, 0]
+                for y in range(y0, y1):
+                    for x in range(x0, x1):
+                        p = got[(y * w + x) * 4:(y * w + x) * 4 + 3]
+                        for i in range(3):
+                            mine[i] += p[i]
+                n = (x1 - x0) * (y1 - y0)
+                source = [0, 0, 0]                   # (b, g, r), of 1600 points of the tile
+                for j in range(40):
+                    for i in range(40):
+                        r, g, b = grid[int((ty + (j + 0.5) / 40) * lines / tiles)][int((tx + (i + 0.5) / 40) * cols / tiles)]
+                        source[0] += b
+                        source[1] += g
+                        source[2] += r
+                if any(abs(mine[k] / n - source[k] / 1600.0) > tol + 4 for k in range(3)):
+                    inside += 1
+    if bad or inside:
+        print("MISMATCH %s: %d pixels outside the picture differ from the original's frame, %d picture samples are "
+              "not the picture's" % (what, bad, inside))
+    return bad + inside
+
+
+def photo_opening(variant):
+    """(x, y, w, h) of what the frame leaves visible, read from the original's own paint plan."""
+    plan = photo_oracle(variant).paint(0)
+    left, right, top, bottom = plan[0:4]         # (no picture in this plan: the four strips come first)
+    return left.w, top.h, right.x - left.w, bottom.y - top.h
+
+
+def photo_plate(variant, style):
+    """(x, y, w, h) of the EXIT plate of frame style `style`, in logical pixels."""
+    x, y, w, h, _row = photo_oracle(variant).table()[style]
+    return x, y, w, h
+
+
+def photo_menu_items(log):
+    """[(type, id, state, text)] of the popup menu the app logged with --show menu, separators included."""
+    items = []
+    if log.exists():
+        for line in log.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            m = re.search(r"type=(0x[0-9a-fA-F]+) id=(\d+) state=(0x[0-9a-fA-F]+) text=\"(.*)\"", line)
+            if m:
+                items.append((int(m.group(1), 16), int(m.group(2)), int(m.group(3), 16), m.group(4)))
+    return items
+
+
+@register("photo_exact")
+def case_photo_exact(_):
+    """The photo stands against the originals.
+
+    1. Every frame style of both stands with no picture - the EXIT plate shown, held, let go off the
+       plate (which is no click): against the original's paint plan, pixel for pixel.
+    2. Pictures that fit the opening, BMP and PNG, at their own size, as the originals placed one:
+       every pixel against the original's frame, the picture's own pixels inside it.
+    3. What the originals could not show - a picture too large, shrunk into the opening; JPEG; JPEG
+       turned by each of EXIF's eight orientations; a transparent PNG: everything around the picture
+       is still the original's frame, and the picture is what its file says.
+    4. A file that is no picture: white, as the originals had it, its path kept.
+    5. The frame changed from the menu, with its choice saved; the frame last chosen read back at
+       start; EXIT closing the stand.
+    Needs the originals + unicorn.  Returns the number of mismatches (0 = pass)."""
+    try:
+        import unicorn  # noqa: F401
+    except ImportError:
+        print("SKIP photo_exact: unicorn not available")
+        return 0
+    if not (ROOT / "extracted" / "YUKIKAZE" / "PHOTOSTAND" / "PHOTOSTAND1.EXE").exists():
+        print("SKIP photo_exact: originals not available")
+        return 0
+    bad = frames = 0
+    pics = photo_test_pictures()
+    for variant in (1, 2):
+        ow, oh = photo_opening(variant)[2:]
+        for style in range(3):
+            # 1. no picture: shown, held, let go off the plate
+            x, y, w, h = photo_plate(variant, style)
+            shots = photo_session(variant, [("down", x + w / 2.0, y + h / 2.0), ("move", 2, 2), ("up", 2, 2)],
+                                  style=None if style == 0 else style)
+            assert len(shots) == 4
+            for i, (frame, state) in enumerate(shots):
+                frames += 1
+                rw, rh, rows, _picture = photo_reference(variant, style, pressed=i == 1)
+                what = "photostand%d style %d, no picture, step %d" % (variant, style, i)
+                bad += compare_frame(frame, rw, rh, rows, what)
+                if state is None or state["picture"] != 0 or state["style"] != style or state["plate"] != (1 if i == 1 else 0):
+                    print("MISMATCH %s: the app says %s" % (what, state))
+                    bad += 1
+            # 2. and 3.
+            for pic in pics:
+                fits = pic["natural"][0] <= ow and pic["natural"][1] <= oh
+                if (pic["kind"] != "exact" and style != 1) or (pic["kind"] == "exact" and not fits):
+                    continue        # what the originals could not show: one frame style is enough; too large for this opening: the shrunk ones stand for it
+                shot = photo_session(variant, picture=PHOTO_PICTURES / pic["name"],
+                                     style=None if style == 0 else style)[0]
+                frames += 1
+                bad += photo_compare(variant, style, shot[0], shot[1], pic,
+                                     "photostand%d style %d with %s" % (variant, style, pic["name"]))
+        # 4. a file that is no picture: white, and its path kept
+        shot = photo_session(variant, picture=PHOTO_PICTURES / "notpicture.txt")[0]
+        rw, rh, rows, _picture = photo_reference(variant, 0)
+        bad += compare_frame(shot[0], rw, rh, rows, "photostand%d with a file that is no picture" % variant)
+        frames += 1
+        if shot[1] is None or shot[1]["picture"] != 0 or not shot[1]["file"].endswith("notpicture.txt"):
+            print("MISMATCH photostand%d: a file that is no picture leaves the app saying %s" % (variant, shot[1]))
+            bad += 1
+        # 5. the frame changed from the menu, the choice saved with the picture's path
+        pic = photo_picture("ramp_100x100.bmp")
+        saved = []
+        shots = photo_session(variant, [("cmd", 40003), ("cmd", 40004), ("cmd", 40002)],
+                              picture=PHOTO_PICTURES / pic["name"], ini=saved)
+        assert len(shots) == 4 and len(saved) == 1
+        for style, (frame, state) in zip((1, 2, 0), shots[1:]):
+            frames += 1
+            bad += photo_compare(variant, style, frame, state, pic,
+                                 "photostand%d after the menu's frame %d" % (variant, style + 1))
+        if not re.search(r"\[photostand%d\][^\[]*?type=0[^\[]*?file=.*ramp_100x100\.bmp" % variant, saved[0], re.S):
+            print("MISMATCH photostand%d: the settings after choosing frame 1 are %r" % (variant, saved[0]))
+            bad += 1
+        # the frame chosen last is the one the stand starts with; EXIT closes it
+        pic = photo_picture("ramp_37x23.bmp")
+        x, y, w, h = photo_plate(variant, 2)
+        shots = photo_session(variant, [("click", x + w / 2.0, y + h / 2.0)], picture=PHOTO_PICTURES / pic["name"],
+                              style=2)
+        assert len(shots) == 2 and shots[1] == (None, None), "EXIT did not close the stand: %r" % (shots[-1],)
+        frames += 1
+        bad += photo_compare(variant, 2, shots[0][0], shots[0][1], pic,
+                             "photostand%d: frame 3, chosen last, read back at the next start" % variant)
+    print("photo_exact: %d frames checked, %d mismatch(es)" % (frames, bad))
+    return bad
+
+
+PHOTO_FILL = {1: "ramp_434x334.bmp", 2: "ramp_260x200.bmp"}      # fills the opening of that stand
+
+
+@register("photo_shots")
+def case_photo_shots(_):
+    """The photo stands as the system shows them, magnified x2: a picture filling the opening at scales
+    1 / 1.5 / 2; the EXIT plate held; no picture; a large JPEG shrunk into the opening; a JPEG turned by
+    its EXIF note (6: on its side); a transparent PNG.  Also: the frame is the same in ja, zh and en,
+    and the tray menu's items - the originals' in Japanese - with the stand's own frame marked."""
+    bad = 0
+    photo_test_pictures()
+    for variant in (1, 2):
+        w, h = photo_oracle(variant).size()
+        first = None
+        for lang in ("ja", "zh", "en"):
+            shot = photo_session(variant, picture=PHOTO_PICTURES / PHOTO_FILL[variant], lang=lang)[0][0]
+            if first is None:
+                first = shot.bgra()
+            elif shot.bgra() != first:
+                print("MISMATCH photostand%d: the %s frame differs from the Japanese one" % (variant, lang))
+                bad += 1
+        for scale in ("1", "1.5", "2"):
+            f = float(scale)
+            frame = photo_session(variant, picture=PHOTO_PICTURES / PHOTO_FILL[variant], scale=scale)[0][0]
+            assert (frame.w, frame.h) == (int(w * f + 0.5), int(h * f + 0.5)), (frame.w, frame.h, w * f, h * f)   # (sizes are rounded)
+            big = zoom(frame, 0, 0, frame.w, frame.h, 2)
+            save_png(OUT / ("photo%d_scale%s.png" % (variant, scale.replace(".", "_"))), big)
+            print("wrote photo%d_scale%s.png (%dx%d, x2)" % (variant, scale, big.w, big.h))
+        x, y, pw, ph = photo_plate(variant, 0)
+        views = [("held", photo_session(variant, [("down", x + pw / 2.0, y + ph / 2.0)])[1][0]),
+                 ("empty", photo_session(variant)[0][0])]
+        for name in ("big.jpg", "turn6.jpg", "alpha.png", "wide.png"):
+            views.append((name.split(".")[0], photo_session(variant, picture=PHOTO_PICTURES / name)[0][0]))
+        for name, frame in views:
+            save_png(OUT / ("photo%d_%s.png" % (variant, name)), zoom(frame, 0, 0, frame.w, frame.h, 2))
+        # the EXIT plate of every frame style, shown and held, magnified x6 (the two faces differ by little)
+        crops = []
+        for style in range(3):
+            x, y, pw, ph = photo_plate(variant, style)
+            start = {"style": None if style == 0 else style}
+            shown = photo_session(variant, **start)[0][0]
+            held = photo_session(variant, [("down", x + pw / 2.0, y + ph / 2.0)], **start)[1][0]
+            for name, frame in (("shown", shown), ("held", held)):
+                crops.append(("frame %d: EXIT %s" % (style + 1, name), zoom(frame, x - 8, y - 8, pw + 16, ph + 16, 6)))
+        sheet(crops, OUT / ("photo%d_plate.png" % variant), columns=2,
+              cell=(max(c.w for _l, c in crops) + 16, max(c.h for _l, c in crops) + 30),
+              title="photostand%d: the EXIT plate of each frame, shown and held, x6" % variant)
+    # the tray menus: the originals' items, the stand's own frame marked, in the three languages
+    for variant in (1, 2):
+        for lang in ("ja", "zh", "en"):
+            for style in (0, 2):
+                name = "photo/menu%d_%s_frame%d" % (variant, lang, style + 1)
+                (OUT / name / "settings").mkdir(parents=True, exist_ok=True)
+                assert kernel32.WritePrivateProfileStringW("photostand%d" % variant, "type", str(style),
+                                                           str(OUT / name / "settings" / "yukikaze.ini"))
+                run_case(name, ["--accessory", "photostand%d" % variant, "--pos", "100,100", "--settings-dir",
+                                "settings", "--lang", lang, "--show", "picture=" + str(PHOTO_PICTURES / PHOTO_FILL[variant])],
+                         menu=True, settle=0.3)
+                items = photo_menu_items(OUT / name / "settings" / ("log-photostand%d.txt" % variant))
+                save_png(OUT / name / "menu.png", text_surface(
+                    ["%-5s id=%-5d %s %s" % ("radio" if ty == 0x0200 else ("bar" if ty == 0x0800 else "item"), i,
+                                             "(o)" if s & 8 else "   ", t) for ty, i, s, t in items], width=480))
+                texts = PHOTO_TEXTS[lang]
+                want = [(0x0000, 40001, 0, texts[0]), (0x0200, 40002, 0x8 if style == 0 else 0, texts[1]),
+                        (0x0200, 40003, 0x8 if style == 1 else 0, texts[2]), (0x0200, 40004, 0x8 if style == 2 else 0, texts[3]),
+                        (0x0800, 0, 3, "-"), (0x0000, 40005, 0, texts[4])]   # (a separator: the system reports it disabled, 3)
+                if items != want:
+                    print("MISMATCH photostand%d menu (%s, frame %d): got %s" % (variant, lang, style + 1, items))
+                    bad += 1
+        print("photostand%d menu (ja): %s" % (variant, [t for _ty, _i, _s, t in photo_menu_items(
+            OUT / ("photo/menu%d_ja_frame1" % variant) / "settings" / ("log-photostand%d.txt" % variant))]))
+    return bad
+
+
 def main():
     names = sys.argv[1:]
     if not names or names == ["list"]:
