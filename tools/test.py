@@ -178,6 +178,18 @@ def test_golden_mailcheck():
     return ("PASS" if rc == 0 else "FAIL"), out
 
 
+def test_golden_launcher():
+    """The launcher against the vectors recorded from LAUNCHER.EXE (layout, looks, hit test, the menus
+    that pick a variant, what a click starts, and the rule for a drag - WM_MOVING - screen by screen)."""
+    bin_dir, inc_dir, env = toolchain_env()
+    built = console_exe(bin_dir, env, "launcher_golden_runner",
+                        ["tests/launcher_golden_runner.cpp", "src/accessories/launcher_model.cpp"])
+    if isinstance(built, tuple):
+        return "FAIL", built[1]
+    rc, out = run([str(built), str(ROOT / "tests" / "golden" / "launcher_frames.txt")], env)
+    return ("PASS" if rc == 0 else "FAIL"), out
+
+
 def test_mail_protocols():
     """The mail checker's POP3 / IMAP conversations (src/accessories/mailcheck_proto), transcript by
     transcript, against tests/golden/mail_protocols.txt - written by tools/ref_mail.py from the RFCs, an
@@ -292,6 +304,7 @@ TESTS = [("emu.selftest", test_emu_selftest), ("golden.analog_hands", test_golde
          ("golden.digital_frames", test_golden_digital), ("golden.calendar", test_golden_calendar),
          ("golden.calculator", test_golden_calculator), ("golden.photostand", test_golden_photostand),
          ("golden.mascot", test_golden_mascot), ("golden.mailcheck", test_golden_mailcheck),
+         ("golden.launcher", test_golden_launcher),
          ("mail.protocols", test_mail_protocols), ("mail.wire", test_mail_wire), ("mail.public", test_mail_public),
          ("gdi.oob", test_gdi_out_of_bounds), ("image.formats", test_image_files),
          ("memo.store", test_memo_store),
