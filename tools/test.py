@@ -178,6 +178,20 @@ def test_golden_mailcheck():
     return ("PASS" if rc == 0 else "FAIL"), out
 
 
+def test_mail_protocols():
+    """The mail checker's POP3 / IMAP conversations (src/accessories/mailcheck_proto), transcript by
+    transcript, against tests/golden/mail_protocols.txt - written by tools/ref_mail.py from the RFCs, an
+    implementation that shares no code with the C++: what is sent, line by line, and how each session
+    ends.  (Nothing here was recorded from the original: its own reading of POP3 is not one to keep.)"""
+    bin_dir, inc_dir, env = toolchain_env()
+    built = console_exe(bin_dir, env, "mailcheck_proto_runner",
+                        ["tests/mailcheck_proto_runner.cpp", "src/accessories/mailcheck_proto.cpp"])
+    if isinstance(built, tuple):
+        return "FAIL", built[1]
+    rc, out = run([str(built), str(ROOT / "tests" / "golden" / "mail_protocols.txt")], env)
+    return ("PASS" if rc == 0 else "FAIL"), out
+
+
 def test_gdi_out_of_bounds():
     """What the photo stands' reference frames assume of GDI (a blit past its source bitmap leaves the
     destination alone there) is measured, not assumed."""
@@ -226,6 +240,7 @@ TESTS = [("emu.selftest", test_emu_selftest), ("golden.analog_hands", test_golde
          ("golden.digital_frames", test_golden_digital), ("golden.calendar", test_golden_calendar),
          ("golden.calculator", test_golden_calculator), ("golden.photostand", test_golden_photostand),
          ("golden.mascot", test_golden_mascot), ("golden.mailcheck", test_golden_mailcheck),
+         ("mail.protocols", test_mail_protocols),
          ("gdi.oob", test_gdi_out_of_bounds), ("image.formats", test_image_files),
          ("memo.store", test_memo_store),
          ("i18n.detect", test_i18n_detect)]
