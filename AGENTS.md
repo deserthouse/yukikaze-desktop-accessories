@@ -49,6 +49,7 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py photo_exact photo_shots   # 相架：像素对拍（需原件 + unicorn）/ 三语截图
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py mascot_exact mascot_shots   # 吉祥物：48 帧与命中区域对拍、12 条录制飞行逐 tick 对拍（含 1.5 倍）/ 截图
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py mail_exact mail_flow mail_shots   # 邮件检查器：34 帧与命中区域对拍、27 条录制飞行逐 tick 对拍（含 1.5 倍）/ 实时流程与设置对话框（假服务器）/ 截图
+.venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py launch_exact launch_flow launch_shots   # 启动器：48 帧与命中区域对拍、菜单与开窗位置 / 真实流程（起子配件、三语提示框、400 条拖动与 400 次显示变更）/ 截图
 .venv/Scripts/python.exe -I -X utf8 tools/emu.py <变体> <时> <分> <秒>    # 原版 ANALOG WM_PAINT 的指针多边形
 .venv/Scripts/python.exe -I -X utf8 tools/test.py mail.protocols mail.wire mail.public   # 邮件检查器：会话对拍 / 假服务器上的套接字与 TLS / 公开服务器只读取问候
 ```
@@ -209,3 +210,23 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
     前缀都不合法的输入（`0`、`00`、空）来验。
   - 截图台往凭据库写的东西只用测试自己的名字（回环地址或向量里的示例域名 + 测试账号），`finally` 里删；
     跑完 `cmdkey /list | grep -i -c yukikaze` 应为 0。
+- 启动器（`src/accessories/launcher_model.*` 是无窗口的布局 / 选型 / 启动映射 / 拖动规则，`launcher.*` 是窗口）：
+  - 原版的十个按钮是子窗口；重制把它们画进脸里，按钮上的不透明像素答 `HTCLIENT`、其余答 `HTCAPTION`。窗口整面不透明，
+    三张位图一律 `CLR_INVALID`。原版只有 0、1、2、3、6 号按钮有选型菜单。
+  - **`0x216` 是 `WM_MOVING`**（拖动中系统提出矩形，lParam 是 `RECT*`），不是 `WM_DISPLAYCHANGE`（0x7E）。原版的拖动规则：
+  某边越过屏幕边缘 5 px 就贴齐，先左、上，再右、下（`launcher::Dragged`，对 1886 条 `W` 向量）。凭记忆的消息号一律
+  对照 `winuser.h` 原文。
+  - **系统不在进程之间传 `WM_MOVING`**：截图台 `SendMessageTimeoutW` 发它立刻回 0、不报错、窗口过程没被调用。要用
+    `--show moving=<launcher_frames.txt>` 让程序进程内把每条 `W` 行发给自己真实的窗口过程，日志一行答一行
+    （`launcher: drag from=… to=… bounds=…`，末尾 `launcher: drags asked: N`）；只有本机屏幕那 400 行能与向量比。
+  - 流程里要菜单就**必须带 `--show menu`**：不带就投右键消息，程序线程被 `TrackPopupMenu` 永久卡住（私有桌面上菜单
+    弹不出来），表现成"日志里没有菜单"。托盘回调的右键是 `WM_RBUTTONUP`（0x205）。
+  - 数日志行以动作之前的条数为基准（`wait_log(模式, 之前 + 1)`）：`wait_log(模式, 1)` 会被上一步的旧行满足。
+    程序先写日志后挪窗口：量位置用 `run.wait_rect(日志说的位置)`。
+  - 启动子配件靠 `CreateProcess`，命令行带上语言、**绝对路径**的设置目录、私有桌面名、日志开关，测试运行里
+    `--quit-after` 至多 6000。**变异对照不许动"转发私有桌面名"这一条**——那个变异体会让子配件落到真实桌面上。
+  - 原版菜单 105 的顶层是一个弹出项「だみー」、下面才是「終了」，原版把顶层直接交给了 `TrackPopupMenu`（事件序列里
+    没有 `GetSubMenu`）；重制的脸 / 托盘菜单直接是"退出"。菜单的层级看资源的原始字节，`tools/ui_resources.txt` 的文本
+    导出不分层。
+  - 变异对照脚本的匹配文本必须恰好出现一次；匹配不上记"未完成"并继续，结束一律还原 + 重建 + 跑门禁——带断言退出
+    会让 `build/` 里留着变异体的 exe。
