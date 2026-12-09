@@ -665,20 +665,32 @@ class RefCalc:
         self.mark_m = False
         self.all_clear()
 
-    def all_clear(self):
+    def all_clear(self):                      # the memory and its mark stay (MC alone empties it)
         self.expr = self.result = self.operand = Fraction(0)
         self.entry, self.display, self.line_b, self.line_c = "0", "0", "", ""
+        self.operand_text = ""
         self.op = None
+        self.operand_start = 0
         self.pending = self.point = self.error = self.mark_e = False
         self.mode = CALC_START
 
     def value(self):
         return Fraction(self.entry)
 
-    def new_line(self):
-        self.line_c, self.expr, self.entry = "", Fraction(0), "0"
+    def fresh_line(self):
+        self.line_c, self.expr = "", Fraction(0)
         self.op = None
-        self.pending = self.point = False
+        self.operand_start = 0
+        self.pending = False
+
+    def start_number(self):
+        """After a result: a fresh line.  After a memory key with an operator waiting the new number
+        takes the old right operand's place on the tape (5 + 3 M+ 4 = is 9); otherwise a fresh line too."""
+        if self.mode == CALC_AFTER_MEMORY and self.pending:
+            self.line_c = self.line_c[:self.operand_start]
+        else:
+            self.fresh_line()
+        self.entry, self.point = "0", False
 
     def rotate(self):
         self.line_b, self.line_c = self.line_c, ""
@@ -712,14 +724,17 @@ class RefCalc:
         return True
 
     def press(self, key):
-        if key == "AC":
-            self.all_clear()
+        if key in ("AC", "C"):                 # after an error C clears everything, as AC does
+            if key == "AC" or self.error:
+                self.all_clear()
+            else:
+                self.clear()
             return
         if self.error:
             return
         if key.isdigit():
             if self.mode in (CALC_AFTER_RESULT, CALC_AFTER_MEMORY):
-                self.new_line()
+                self.start_number()
             if self.entry == "0":
                 self.entry = key
             elif len(self.entry) < self.width:
@@ -731,8 +746,8 @@ class RefCalc:
             self.mode = CALC_ENTERING
         elif key == ".":
             if self.mode in (CALC_AFTER_RESULT, CALC_AFTER_MEMORY):
-                self.new_line()
-            if self.point:
+                self.start_number()
+            if self.point or len(self.entry) >= self.width:     # an entry that fills the display has no room for a point
                 return
             if self.entry == "0" and (not self.line_c or not self.line_c[-1].isdigit()):
                 self.line_c += "0"
@@ -742,39 +757,44 @@ class RefCalc:
             self.display = self.entry
             self.mode = CALC_ENTERING
         elif key in "+-*/":
-            if self.pending and self.mode in (CALC_ENTERING, CALC_AFTER_MEMORY):
-                r = self.apply(self.expr, self.value(), self.op)
-                if r is None:
-                    self.line_c += key
-                    self.fail()
-                    return
-                self.expr = r
-            elif self.mode == CALC_AFTER_RESULT:
-                self.expr = self.result
-            elif self.mode in (CALC_ENTERING, CALC_AFTER_MEMORY):
-                self.expr = self.value()
-            elif self.mode == CALC_START:
-                self.expr = Fraction(0)
-            self.line_c += key
+            if self.mode == CALC_AFTER_OPERATOR:
+                self.line_c = self.line_c[:-1] + key         # the operator just typed gives way: 5 + * is 5 *
+            else:
+                if self.mode == CALC_AFTER_RESULT:
+                    self.expr = self.result                   # the result is the left operand, and opens the line
+                    self.line_c = self.display
+                elif self.pending and self.mode in (CALC_ENTERING, CALC_AFTER_MEMORY):
+                    r = self.apply(self.expr, self.value(), self.op)     # the operation waiting is carried out first
+                    text = calc_text(r, self.width) if r is not None else None
+                    if text is None:
+                        self.line_c += key
+                        self.fail()
+                        return
+                    self.expr, self.display = r, text        # the display shows the running result: 2 + 3 * -> 5
+                elif self.mode in (CALC_ENTERING, CALC_AFTER_MEMORY):
+                    self.expr = self.value()
+                else:                                        # start: the entry is "0"
+                    self.expr = Fraction(0)
+                    self.line_c = self.display
+                self.line_c += key
             self.op, self.pending, self.point, self.entry = key, True, False, "0"
+            self.operand_start = len(self.line_c)
             self.mode = CALC_AFTER_OPERATOR
         elif key == "=":
-            if self.mode == CALC_AFTER_RESULT:
+            if self.mode == CALC_AFTER_RESULT:               # '=' again: the last operation, once more
                 if not self.pending:
                     return
-                a, b = self.result, self.operand
-            elif self.mode == CALC_AFTER_OPERATOR:
+                a, b, b_text = self.result, self.operand, self.operand_text
+                self.line_c = self.display + self.op + b_text   # the sum that is done: 5 + 3 = 8, = -> 8 + 3 =
+            elif self.mode == CALC_AFTER_OPERATOR and self.pending:     # 5 + = -> 5 + 5
                 a = b = self.expr
-            elif self.mode in (CALC_ENTERING, CALC_AFTER_MEMORY):
-                if not self.pending:
-                    return
-                a, b = self.expr, self.value()
+                b_text = self.display
+            elif self.mode in (CALC_ENTERING, CALC_AFTER_MEMORY) and self.pending:
+                a, b, b_text = self.expr, self.value(), self.display
             else:
-                if not self.pending:
-                    return
-                a, b = self.expr, Fraction(0)
-            self.operand = b
+                return                                       # nothing to work out
             self.line_c += "="
+            self.operand, self.operand_text = b, b_text
             self.rotate()
             r = self.apply(a, b, self.op)
             if r is None:
@@ -790,17 +810,22 @@ class RefCalc:
             if self.pending and self.op in "+-":             # 200 + 10 % -> 200 + 20
                 v = round_significant(self.expr * v, CALC_PRECISION)
             v = round_significant(v / 100, CALC_PRECISION)
+            text = calc_text(v, self.width)
+            if text is None:                                 # a percentage the display could not show
+                self.fail()
+                return
             self.line_c += "%"
             self.rotate()
             r = self.apply(self.expr, v, self.op) if self.pending else v
             if r is None:
                 self.fail()
                 return
-            self.operand = v
+            self.operand, self.operand_text = v, text
             self.show(r)
             self.point = False
             self.mode = CALC_AFTER_RESULT
         elif key in ("M+", "M-"):
+            # the value shown - with an operator waiting, what the line comes to so far (5 + 3 M+ keeps 8)
             if self.mode in (CALC_ENTERING, CALC_AFTER_MEMORY):
                 if self.pending:
                     v = self.apply(self.expr, self.value(), self.op)
@@ -815,34 +840,45 @@ class RefCalc:
                 v = self.result
             else:
                 v = Fraction(0)
-            self.memory = round_significant(self.memory - v if key == "M-" else self.memory + v, CALC_PRECISION)
-            if calc_text(self.memory, self.width) is None:  # more than the display could ever recall
+            kept = round_significant(self.memory - v if key == "M-" else self.memory + v, CALC_PRECISION)
+            if calc_text(kept, self.width) is None:          # more than the display could ever recall: not kept
                 self.fail()
                 return
-            self.mark_m = self.memory != 0
-            self.mode = CALC_AFTER_MEMORY
+            self.memory, self.mark_m = kept, kept != 0
+            if self.mode == CALC_ENTERING:                   # the number is finished: a digit starts another
+                self.mode = CALC_AFTER_MEMORY
         elif key == "MR":
             text = calc_text(self.memory, self.width)
             if text is None:
                 self.fail()
                 return
+            if self.mode == CALC_AFTER_OPERATOR:
+                pass                                         # the memory is the operator's right operand: 7 + MR -> 7 + 5
+            elif self.mode in (CALC_ENTERING, CALC_AFTER_MEMORY) and self.pending:
+                self.line_c = self.line_c[:self.operand_start]     # it takes the right operand's place: 7 + 3 MR -> 7 + 5
+            else:
+                self.fresh_line()                            # it opens a line of its own
+            self.line_c += text
+            self.operand_start = len(self.line_c) - len(text)
             self.entry = self.display = text
             self.point = "." in text
-            self.rotate()
             self.mode = CALC_AFTER_MEMORY
         elif key == "MC":
             self.memory, self.mark_m = Fraction(0), False
-            self.rotate()
-        elif key == "C":
-            if self.error:
-                self.all_clear()
-            else:
-                self.entry = self.display = "0"
-                self.point = False
-                self.mode = CALC_START
-                self.rotate()
+            if self.mode == CALC_ENTERING:                   # as M+: the number is finished
+                self.mode = CALC_AFTER_MEMORY
         else:
             raise AssertionError("no such key: %r" % key)
+
+    def clear(self):
+        """C drops the expression - the line being typed is closed, it moves up as one ended by '='
+        does - and leaves the memory alone."""
+        if self.line_c:
+            self.rotate()
+        self.entry = self.display = "0"
+        self.point = False
+        self.op, self.operand_start, self.pending = None, 0, False
+        self.mode = CALC_START
 
     def state(self):
         return (self.display, self.line_b, self.line_c, int(self.mark_m), int(self.mark_e))
@@ -882,6 +918,11 @@ CALC_CURATED = [
     "1,0,0,0,0,0,0,0,0,/,3,=", "1,/,3,0,0,0,0,0,0,0,0,=", "0.,0,0,0,0,0,0,1,*,0.,0,0,0,0,0,0,1,=", "0.1,+,0.2,=",
     "0.1,+,0.2,=,+,0.3,=", "1,/,3,*,3,=", "2,/,3,*,3,=", "1,/,7,*,7,=", "9999999,+,9999999,-,9999999,=",
     "123456789,-,123456788,=", "0.00000001,+,0.00000001,=",
+    # the running result on the display, an operator giving way, the memory keys on the tape, C
+    "12,+,34,*,56,/,7,=", "1,/,3,*,3,=", "5,+,*,3,=", "5,+,/,3,=", "5,+,3,M+,4,=", "5,+,3,M+,.,5,=", "7,+,3,MR,=",
+    "7,+,MR,=", "5,+,3,MR,4,=", "5,M+,MR,+,3,=", "5,+,3,=,MR,=", "5,+,3,=,MR,+,1,=", "5,+,3,=,M+,=", "5,+,3,=,MC,=",
+    "5,+,3,MC,=", "5,+,MC,=", "5,+,3,=,C", "5,+,3,=,C,4,+,1,=", "C,+,5,=", "5,+,3,M+,C,MR", "0.1,+,0.2,M+,M+,MR",
+    "999999999,M+,999999999,C,MR", "5,+,3,%,MC,=", "5,+,3,M+,MR,=", "MR,MR", "5,MR,MR", "5,+,MR,MR,=", "5,M+,3,M+,4,=",
 ]
 
 CALC_NAMED = ("AC", "M+", "M-", "MR", "MC")
@@ -948,7 +989,12 @@ def write_calculator_keys():
         "    of one sequence follow each other, each one key longer",
         "F w mantissa exponent text           mantissa * 10^exponent in at most w characters (E = it does not fit)",
         "Between operations sixteen significant digits are kept; results are rounded half up to what fits.",
-        "Keys: 0-9 . + - * / = AC C M+ M- MR MC.",
+        "Keys: 0-9 . + - * / = AC C M+ M- MR MC.  An operator carries out the operation waiting before it",
+        "and the display shows that running result; a second operator replaces the first; '=' again",
+        "repeats the last operation (the tape then shows the sum that is done: 5 + 3 = 8, = -> 8 + 3 =);",
+        "M+ / M- keep the value shown (with an operator waiting, what the line comes to) and change",
+        "nothing else; MR types the memory as the right operand; C drops the expression, AC the tape too,",
+        "both leaving the memory to MC.",
     ], calc_key_lines() + calc_text_lines())
 
 

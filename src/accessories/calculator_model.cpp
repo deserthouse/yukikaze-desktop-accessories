@@ -122,6 +122,14 @@ int KeyAt(const Layout& layout, int x, int y) {
     return 0;
 }
 
+int KeyIndex(const Layout& layout, int id) {
+    for (int i = 0; i < kKeyCount; i++) {
+        if (layout.key[i].id == id)
+            return i;
+    }
+    return -1;
+}
+
 int KeyForVk(unsigned vk, bool shift, bool control) {
     // digits: the top row (Shift + 5 is %) and the pad
     if (vk >= '0' && vk <= '9')
@@ -576,8 +584,8 @@ bool ToText(const Decimal& a, int width, char* out, int size) {
 // ------------------------------------------------------------------ the calculator
 
 Calc::Calc(int digits)
-    : digits_(digits), op_(-1), pending_(false), has_point_(false), mark_m_(false), mark_e_(false), error_(false),
-      mode_(kStart) {
+    : digits_(digits), op_(-1), operand_start_(0), pending_(false), has_point_(false), mark_m_(false), mark_e_(false),
+      error_(false), mode_(kStart) {
     Zero(&expr_);
     Zero(&result_);
     Zero(&operand_);
@@ -586,7 +594,7 @@ Calc::Calc(int digits)
     display_ = "0";
 }
 
-void Calc::AllClear() {
+void Calc::AllClear() {                                  // (the memory and its mark are MC's alone to clear)
     Zero(&expr_);
     Zero(&result_);
     Zero(&operand_);
@@ -595,6 +603,7 @@ void Calc::AllClear() {
     line_b_.clear();
     line_c_.clear();
     op_ = -1;
+    operand_start_ = 0;
     pending_ = has_point_ = error_ = mark_e_ = false;
     mode_ = kStart;
 }
@@ -606,12 +615,24 @@ Decimal Calc::EntryValue() const {
     return v;
 }
 
-void Calc::NewLine() {
+void Calc::FreshLine() {
     line_c_.clear();
     Zero(&expr_);
-    entry_ = "0";
     op_ = -1;
-    pending_ = has_point_ = false;
+    operand_start_ = 0;
+    pending_ = false;
+}
+
+// After a result that is a fresh line.  After a memory key the number before it is finished: with
+// an operator waiting the new number is its right operand and takes the old one's place on the tape
+// (5 + 3 M+ 4 = is 9), without one it is a fresh line too.
+void Calc::StartNumber() {
+    if (mode_ == kAfterMemory && pending_)
+        line_c_.resize(static_cast<size_t>(operand_start_));
+    else
+        FreshLine();
+    entry_ = "0";
+    has_point_ = false;
 }
 
 void Calc::Rotate() {
@@ -640,12 +661,15 @@ bool Calc::Show(const Decimal& value) {
 }
 
 void Calc::Press(int key) {
-    if (key == kAllClear) {
-        AllClear();
+    if (key == kAllClear || key == kClear) {              // after an error C clears everything, as AC does
+        if (key == kAllClear || error_)
+            AllClear();
+        else
+            Clear();
         return;
     }
     if (error_)
-        return;                                        // everything else waits for C or AC
+        return;                                          // everything else waits for C or AC
     if (key >= kDigit0 && key <= kDigit9) {
         TypeDigit(key - kDigit0);
         return;
@@ -660,30 +684,33 @@ void Calc::Press(int key) {
         case kMemoryClear:
             Zero(&memory_);
             mark_m_ = false;
-            Rotate();
+            if (mode_ == kEntering)                      // as M+: the number is finished
+                mode_ = kAfterMemory;
             break;
-        case kClear: Clear(); break;
-        default: break;                                // EXIT: the window's business
+        default: break;                                  // EXIT: the window's business
     }
 }
 
 void Calc::TypeDigit(int digit) {
     if (mode_ == kAfterResult || mode_ == kAfterMemory)
-        NewLine();                                     // a result or a memory key ended the line
-    const std::string next = entry_ == "0" ? std::string(1, static_cast<char>('0' + digit)) : entry_ + static_cast<char>('0' + digit);
-    if (static_cast<int>(next.size()) > digits_)
-        return;                                        // the display is full
-    entry_ = next;
-    line_c_ += static_cast<char>('0' + digit);
+        StartNumber();
+    const char c = static_cast<char>('0' + digit);
+    if (entry_ == "0")
+        entry_.assign(1, c);
+    else if (static_cast<int>(entry_.size()) < digits_)
+        entry_ += c;
+    else
+        return;                                          // the display is full
+    line_c_ += c;
     display_ = entry_;
     mode_ = kEntering;
 }
 
 void Calc::TypePoint() {
     if (mode_ == kAfterResult || mode_ == kAfterMemory)
-        NewLine();
-    if (has_point_)
-        return;
+        StartNumber();
+    if (has_point_ || static_cast<int>(entry_.size()) >= digits_)
+        return;                                          // (an entry that fills the display has no room for a point)
     // the tape reads "0.5", not ".5", when the point opens the number
     if (entry_ == "0" && (line_c_.empty() || !isdigit(static_cast<unsigned char>(line_c_[line_c_.size() - 1]))))
         line_c_ += '0';
@@ -695,54 +722,65 @@ void Calc::TypePoint() {
 }
 
 void Calc::TypeOperator(int op) {
-    if (pending_ && (mode_ == kEntering || mode_ == kAfterMemory)) {
-        // the operation waiting is carried out first: 2 + 3 * -> 5 *
-        Decimal r;
-        if (Apply(&r, expr_, EntryValue(), op_) != 1) {
-            line_c_ += kOpChar[op];
-            Fail();
-            return;
+    if (mode_ == kAfterOperator) {
+        // the operator just typed gives way: 5 + * is 5 *
+        line_c_[line_c_.size() - 1] = kOpChar[op];
+    } else {
+        if (mode_ == kAfterResult) {
+            expr_ = result_;                             // the result is the left operand, and opens the line
+            line_c_ = display_;
+        } else if (pending_ && (mode_ == kEntering || mode_ == kAfterMemory)) {
+            // the operation waiting is carried out first: 2 + 3 * -> 5 *
+            Decimal r;
+            char text[48];
+            if (Apply(&r, expr_, EntryValue(), op_) != 1 || !ToText(r, digits_, text, sizeof(text))) {
+                line_c_ += kOpChar[op];
+                Fail();
+                return;
+            }
+            expr_ = r;
+            display_ = text;                             // what the display shows is the running result
+        } else if (mode_ == kEntering || mode_ == kAfterMemory) {
+            expr_ = EntryValue();
+        } else {                                         // kStart: the entry is "0"
+            Zero(&expr_);
+            line_c_ = display_;
         }
-        expr_ = r;
-    } else if (mode_ == kAfterResult) {
-        expr_ = result_;
-    } else if (mode_ == kEntering || mode_ == kAfterMemory) {
-        expr_ = EntryValue();
-    } else if (mode_ == kStart) {
-        Zero(&expr_);                                  // the entry is "0": 5 C + 3 = -> 3
+        line_c_ += kOpChar[op];
     }
-    // (after an operator the new one simply replaces it)
-    line_c_ += kOpChar[op];
     op_ = op;
     pending_ = true;
     has_point_ = false;
     entry_ = "0";
+    operand_start_ = static_cast<int>(line_c_.size());
     mode_ = kAfterOperator;
 }
 
 void Calc::Equals() {
     Decimal a, b;
-    if (mode_ == kAfterResult) {                       // '=' again: the last operation, again
+    const char* b_text = operand_text_.c_str();          // (a repeated '=' keeps the operand it repeats)
+    if (mode_ == kAfterResult) {                         // '=' again: the last operation, once more
         if (!pending_)
             return;
         a = result_;
         b = operand_;
-    } else if (mode_ == kAfterOperator) {              // 5 + = -> 5 + 5
+        line_c_ = display_;                              // the tape shows the sum that is done: 5 + 3 = 8, = -> 8 + 3 =
+        line_c_ += kOpChar[op_];
+        line_c_ += operand_text_;
+    } else if (mode_ == kAfterOperator && pending_) {    // 5 + = -> 5 + 5
         a = expr_;
         b = expr_;
-    } else if (mode_ == kEntering || mode_ == kAfterMemory) {
-        if (!pending_)
-            return;
+        b_text = display_.c_str();
+    } else if ((mode_ == kEntering || mode_ == kAfterMemory) && pending_) {
         a = expr_;
         b = EntryValue();
+        b_text = display_.c_str();
     } else {
-        if (!pending_)
-            return;
-        a = expr_;
-        Zero(&b);
+        return;                                          // nothing to work out
     }
-    operand_ = b;
     line_c_ += '=';
+    operand_ = b;
+    operand_text_ = b_text;
     Rotate();
     Decimal r;
     if (Apply(&r, a, b, op_) != 1) {
@@ -760,12 +798,17 @@ void Calc::Percent() {
     Decimal v = EntryValue(), hundredth, r;
     FromText(&hundredth, "0.01");
     const bool of_first = pending_ && (op_ == 0 || op_ == 1);
-    if (of_first) {                                    // 200 + 10 % -> 200 + 20
+    if (of_first) {                                      // 200 + 10 % -> 200 + 20
         Multiply(&v, expr_, v);
         Round(&v, v, kPrecision);
     }
     Multiply(&v, v, hundredth);
     Round(&v, v, kPrecision);
+    char text[48];
+    if (!ToText(v, digits_, text, sizeof(text))) {       // a percentage the display could not show
+        Fail();
+        return;
+    }
     line_c_ += '%';
     Rotate();
     if (pending_) {
@@ -777,15 +820,18 @@ void Calc::Percent() {
         r = v;
     }
     operand_ = v;
+    operand_text_ = text;
     Show(r);
     has_point_ = false;
     mode_ = kAfterResult;
 }
 
+// M+ / M- work on the value shown - with an operator waiting, on what the line comes to so far
+// (5 + 3 M+ keeps 8) - and change nothing else but the memory and its mark.
 void Calc::MemoryAdd(bool minus) {
-    Decimal v, r;
+    Decimal v, r, kept;
     if (mode_ == kEntering || mode_ == kAfterMemory) {
-        if (pending_) {                                // 5 + 3 M+ keeps 8
+        if (pending_) {
             if (Apply(&v, expr_, EntryValue(), op_) != 1) {
                 Fail();
                 return;
@@ -794,7 +840,7 @@ void Calc::MemoryAdd(bool minus) {
             v = EntryValue();
         }
     } else if (mode_ == kAfterOperator) {
-        v = expr_;
+        v = expr_;                                       // 5 + M+ keeps 5
     } else if (mode_ == kAfterResult) {
         v = result_;
     } else {
@@ -803,39 +849,58 @@ void Calc::MemoryAdd(bool minus) {
     if (minus)
         Negate(&v);
     Add(&r, memory_, v);
-    Round(&memory_, r, kPrecision);
+    Round(&kept, r, kPrecision);
     char text[48];
-    if (!ToText(memory_, digits_, text, sizeof(text))) {   // more than the display could ever recall
+    if (!ToText(kept, digits_, text, sizeof(text))) {    // more than the display could ever recall: not kept
         Fail();
         return;
     }
+    memory_ = kept;
     mark_m_ = !IsZero(memory_);
-    mode_ = kAfterMemory;
+    if (mode_ == kEntering)                              // the number is finished: a digit starts another
+        mode_ = kAfterMemory;
 }
 
+// MR types the memory's value as a number: after an operator it is the right operand (7 + MR ->
+// 7 + 5), with a right operand typed it takes its place (7 + 3 MR -> 7 + 5), otherwise it opens a
+// line of its own.
 void Calc::Recall() {
     char text[48];
     if (!ToText(memory_, digits_, text, sizeof(text))) {
         Fail();
         return;
     }
+    if (mode_ == kAfterOperator) {
+        // the memory is the operator's right operand
+    } else if ((mode_ == kEntering || mode_ == kAfterMemory) && pending_) {
+        line_c_.resize(static_cast<size_t>(operand_start_));
+    } else {
+        FreshLine();
+    }
+    line_c_ += text;
+    operand_start_ = static_cast<int>(line_c_.size()) - static_cast<int>(strlen(text));
     entry_ = text;
     has_point_ = entry_.find('.') != std::string::npos;
     display_ = entry_;
-    Rotate();
     mode_ = kAfterMemory;
 }
 
+// C drops the expression - the line being typed is closed, it moves up as one ended by '=' does -
+// and leaves the memory alone (AC clears the tape with it; MC alone empties the memory).
 void Calc::Clear() {
     if (error_) {
         AllClear();
         return;
     }
+    if (!line_c_.empty())
+        Rotate();
     entry_ = "0";
     display_ = "0";
     has_point_ = false;
+    op_ = -1;
+    operand_start_ = 0;
+    pending_ = false;
     mode_ = kStart;
-    Rotate();
 }
 
 }  // namespace calculator

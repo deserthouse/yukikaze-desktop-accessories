@@ -58,6 +58,8 @@ const Layout& LayoutOf(int variant);
 
 // The key under a point of the window (0 = none: there the face is dragged by).
 int KeyAt(const Layout& layout, int x, int y);
+// Where a key id sits in the layout's order (-1 = no such key).
+int KeyIndex(const Layout& layout, int id);
 // The key an original clicked for a virtual key (0 = it answered nothing to it).
 int KeyForVk(unsigned vk, bool shift, bool control);
 // The original's WM_PAINT, blit for blit, for what the panels show -> [plan, plan + *count).
@@ -93,11 +95,13 @@ int Apply(Decimal* out, const Decimal& a, const Decimal& b, int op);
 bool ToText(const Decimal& a, int width, char* out, int size);
 
 // ------------------------------------------------------------------ the calculator
-// What the originals' keys do, done right.  Entries are up to `digits` characters; a digit typed after
-// a result or a memory key starts a new tape line; an operator after a result carries it on; '='
+// What the originals' keys do, done right.  Entries are up to `digits` characters; an operator
+// carries out the operation waiting before it and the display shows that running result; '='
 // pressed again repeats the last operation; '%' is the percentage of the first operand for + and -
-// and a plain hundredth for the rest; a result that cannot be shown (too large) or a division by
-// zero shows E and lights the E mark until C or AC.
+// and a plain hundredth for the rest; the memory keys work on the value shown (5 M+ keeps 5, 5 + 3
+// M+ keeps 8) and finish the number being typed; C drops the expression, AC clears the tape with it
+// - both keep the memory, as the originals did (MC alone empties it); a result that cannot be shown
+// (too large) or a division by zero shows E and lights the E mark until C or AC.
 class Calc {
 public:
     explicit Calc(int digits);
@@ -115,9 +119,10 @@ private:
     enum Mode { kStart, kEntering, kAfterOperator, kAfterResult, kAfterMemory };
 
     Decimal EntryValue() const;
-    void NewLine();                          // after a result or a memory key: a fresh expression
-    void Rotate();                           // the tape: the line being typed moves up
-    void Fail();                             // E on the display
+    void FreshLine();                         // a new expression line: nothing waits any more
+    void StartNumber();                       // after a result or a memory key: a number starts
+    void Rotate();                            // the tape: the line being typed moves up
+    void Fail();                              // E on the display
     void TypeDigit(int digit);
     void TypePoint();
     void TypeOperator(int op);
@@ -126,17 +131,19 @@ private:
     void MemoryAdd(bool minus);
     void Recall();
     void Clear();
-    bool Show(const Decimal& value);         // result := value, display := its text; false = E
+    bool Show(const Decimal& value);          // result := value, display := its text; false = E
 
     int digits_;
-    Decimal expr_;                           // the left operand of the operator waiting
-    Decimal result_;                         // the last result
-    Decimal operand_;                        // the right operand the last '=' used (for a repeated '=')
+    Decimal expr_;                            // the left operand of the operator waiting
+    Decimal result_;                          // the last result
+    Decimal operand_;                         // the right operand the last '=' used (for a repeated '=')
     Decimal memory_;
     std::string entry_, display_, line_b_, line_c_;
-    int op_;                                 // 0..3 = + - * /, -1 = none
-    bool pending_;                           // an operator waits for its right operand
-    bool has_point_;                         // the entry already has its point
+    std::string operand_text_;                // the operand as shown on the tape (for a repeated '=')
+    int op_;                                  // 0..3 = + - * /, -1 = none
+    int operand_start_;                       // where the right operand's text begins on the line being typed
+    bool pending_;                            // an operator waits for its right operand
+    bool has_point_;                          // the entry already has its point
     bool mark_m_, mark_e_, error_;
     Mode mode_;
 };
