@@ -300,11 +300,23 @@ def test_image_files():
     return ("PASS" if rc == 0 else "FAIL"), out
 
 
+def test_assets_source():
+    """The build's other way to its assets - a checkout of the assets repository, verified file by file
+    against its manifest - gives the same manifest, id header and resource script as exporting from the
+    originals does; what is not the repository's set is refused."""
+    if not originals_available():
+        return "SKIP", "originals not available"
+    rc, out = run([sys.executable, "-I", "-X", "utf8", str(ROOT / "tests" / "assets_source.py"),
+                   str(OUT / "assets_source")])
+    return ("PASS" if rc == 0 else "FAIL"), out
+
+
 TESTS = [("emu.selftest", test_emu_selftest), ("golden.analog_hands", test_golden_analog),
          ("golden.digital_frames", test_golden_digital), ("golden.calendar", test_golden_calendar),
          ("golden.calculator", test_golden_calculator), ("golden.photostand", test_golden_photostand),
          ("golden.mascot", test_golden_mascot), ("golden.mailcheck", test_golden_mailcheck),
          ("golden.launcher", test_golden_launcher),
+         ("assets.source", test_assets_source),
          ("mail.protocols", test_mail_protocols), ("mail.wire", test_mail_wire), ("mail.public", test_mail_public),
          ("gdi.oob", test_gdi_out_of_bounds), ("image.formats", test_image_files),
          ("memo.store", test_memo_store),

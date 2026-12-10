@@ -9,6 +9,12 @@ Toolchain: the only native compiler on this machine, CodeBlocks MinGW GCC 4.9.2 
 It is addressed through its 8.3 short path on purpose: windres spawns its C preprocessor from its
 own, unquoted path, so a directory with a space in its name ("Program Files (x86)") breaks it.
 Override with the YUKIKAZE_MINGW environment variable.
+
+The art and the sounds are not in the repository.  Every build exports them from the originals under
+extracted/ (never tracked) or, without those, takes them from a checkout of the assets repository,
+deserthouse/yukikaze-desktop-accessories-assets - beside this folder, or where --assets or the
+YUKIKAZE_ASSETS variable says - after verifying every file against the repository's manifest
+(tools/export_assets.py).  From either the same program results.
 """
 import argparse
 import contextlib
@@ -68,16 +74,16 @@ def run(cmd, cwd=None, env=None):
     return proc.returncode
 
 
-def build_res(bin_dir, inc_dir, obj_dir, verbose):
+def build_res(bin_dir, inc_dir, obj_dir, verbose, assets=None):
     sys.path.insert(0, str(ROOT / "tools"))
     import export_assets
     import gen_strings
     if _QUIET:
         with contextlib.redirect_stdout(io.StringIO()):
-            export_assets.main()
+            export_assets.provide(assets)
             gen_strings.main()
     else:
-        export_assets.main()
+        print(export_assets.provide(assets))
         gen_strings.main()
     res_rc = ROOT / "src" / "res" / "yukikaze.rc"
     out = obj_dir / "yukikaze.res"
@@ -115,6 +121,10 @@ def main():
     ap.add_argument("--no-link", action="store_true", help="compile only (syntax check)")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("-q", "--quiet", action="store_true", help="only the result line / errors")
+    ap.add_argument("--assets", metavar="DIR",
+                    help="take the art and the sounds from DIR, a checkout of the assets repository "
+                         "(the default: the originals under extracted/ if they are at hand, else a checkout "
+                         "beside this folder)")
     args = ap.parse_args()
     global _QUIET
     _QUIET = args.quiet
@@ -152,7 +162,7 @@ def main():
             if old.is_file():
                 old.unlink()
     obj_dir.mkdir(parents=True, exist_ok=True)
-    res = build_res(bin_dir, inc_dir, obj_dir, args.verbose)
+    res = build_res(bin_dir, inc_dir, obj_dir, args.verbose, args.assets)
 
     sources = sorted((ROOT / "src").rglob("*.cpp"))
     objs, failed = [], False

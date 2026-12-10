@@ -17,6 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import export_assets
 from emu import DigitalOracle, analog_paint
 from digital_model import K_GLYPH, K_MASK, RefClock
 
@@ -1436,12 +1437,20 @@ def mascot_step_lines():
     return lines
 
 
-def mascot_unreached(coverage):
+def mascot_listing():
+    """The listing of MASCOT.EXE if one is at hand, else None: where the assets repository keeps it
+    (disasm/MASCOT.asm - that repository is found as the build finds it), or under tools/disasm."""
+    folders = [ROOT / "tools"] + ([export_assets.repository_folder()] if export_assets.repository_folder() else [])
+    for folder in folders:
+        listing = folder / "disasm" / "MASCOT.asm"
+        if listing.is_file():
+            return listing
+    return None
+
+
+def mascot_unreached(coverage, listing):
     """(unreached, total): the listing's instructions in the timer procedure and its helpers that no
-    recorded flight ran, by address, and how many there are.  The listing is only read; without it (0, 0)."""
-    listing = ROOT / "tools" / "disasm" / "MASCOT.asm"
-    if not listing.exists():
-        return [], 0
+    recorded flight ran, by address, and how many there are.  The listing is only read."""
     unreached, total = [], 0
     for line in listing.read_text(encoding="utf-8", errors="replace").splitlines():
         m = re.match(r"^0x([0-9a-f]{8}): (\S+)", line)
@@ -1569,9 +1578,14 @@ def mascot_tick_lines():
         coverage |= o.executed
         lines += flight
         print("  flight %-13s seed %d, %4d ticks" % (name, seed, len(flight)))
-    unreached, total = mascot_unreached(coverage)
-    lines.insert(0, "# coverage: of the timer procedure's %d instructions (0x401000..0x401e5f) these flights ran %d; "
-                    "never run: %s" % (total, total - len(unreached), " ".join("0x%x" % va for va in unreached) or "none"))
+    listing = mascot_listing()
+    if listing is None:
+        lines.insert(0, "# coverage: not measured - no listing of MASCOT.EXE at hand (the assets repository keeps one: "
+                        "disasm/MASCOT.asm)")
+    else:
+        unreached, total = mascot_unreached(coverage, listing)
+        lines.insert(0, "# coverage: of the timer procedure's %d instructions (0x401000..0x401e5f) these flights ran %d; "
+                        "never run: %s" % (total, total - len(unreached), " ".join("0x%x" % va for va in unreached) or "none"))
     return lines
 
 
