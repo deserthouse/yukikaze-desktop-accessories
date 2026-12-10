@@ -322,6 +322,12 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
 - 打包进 zip 的只有三样：`Yukikaze.exe`、`README.txt`（中英各一段的快速说明 + 版权声明，由 `tools/package.py` 现写）、
   `LICENSE`。README 的预览图由 `shoot.py readme_shots` 生成到 `tests/out/shots/readme/`，**读图确认后**再拷进
   `docs/screenshots/`（五张）与 `docs/img/logo.png`。
+- **软件仓的历史重写过一次**（2026-12-10，推送之前）：`git filter-repo` 把那 40 个搬走的路径从全部历史里去掉——提交数
+  不变（49），HEAD 的树与重写前逐字节相同，提交号全变了（文档里不再引用任何提交号）。重写前的完整历史在
+  `tests/_scratch/_backup/yukikaze-before-rewrite.bundle`（`git bundle verify` 通过）。
+- **干净克隆检验**（2026-12-10）：两个仓库重新克隆到别处、软件的克隆里没有原件 → 构建默认找到同级的素材仓克隆，
+  取 203 个文件、校验通过，exe 是同一个 SHA-256 `02c934c7…`；素材仓的克隆里跑 `tools/regenerate.py`
+  （`YUKIKAZE_ORIGINALS` 指向原件）8 项都与提交一致——清单与报告的行尾经 git 进出没有变。
 
 ## 测试与验证边界
 
