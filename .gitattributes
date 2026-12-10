@@ -1,0 +1,3 @@
+# text in the repository's own line endings, whatever the platform of the checkout
+* text=auto eol=lf
+*.png binary

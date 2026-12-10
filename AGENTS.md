@@ -47,6 +47,7 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 .venv/Scripts/python.exe -I -X utf8 tools/export_assets.py --publish ../yukikaze-desktop-accessories-assets   # 把原件导出的素材与清单填进素材仓（提交素材仓之前）
 .venv/Scripts/python.exe -I -X utf8 tools/test.py             # 控制台测试（记录器自检 + 黄金向量对拍 + 素材取件）
 .venv/Scripts/python.exe -I -X utf8 tools/build.py --probe    # 工具链能力探针
+.venv/Scripts/python.exe -I -X utf8 tools/package.py     # 打包 release 的 zip（拒绝比源码旧的构建；打印大小与 SHA-256）
 .venv/Scripts/python.exe -I -X utf8 tools/golden_vectors.py   # 重新录制黄金向量（需原件 + unicorn）
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py list          # 截图用例清单
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py analog_scales  # 某个用例 -> tests/out/shots/*.png
@@ -57,7 +58,8 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py photo_exact photo_shots   # 相架：像素对拍（需原件 + unicorn）/ 三语截图
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py mascot_exact mascot_shots   # 吉祥物：48 帧与命中区域对拍、12 条录制飞行逐 tick 对拍（含 1.5 倍）/ 截图
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py mail_exact mail_flow mail_shots   # 邮件检查器：34 帧与命中区域对拍、27 条录制飞行逐 tick 对拍（含 1.5 倍）/ 实时流程与设置对话框（假服务器）/ 截图
-.venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py launch_exact launch_flow launch_shots   # 启动器：48 帧与命中区域对拍、菜单与开窗位置 / 真实流程（起子配件、三语提示框、400 条拖动与 400 次显示变更）/ 截图
+.venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py launch_exact launch_flow launch_shots   # 启动器：44 帧与命中区域对拍、菜单与开窗位置 / 真实流程（起子配件、点置灰按钮、400 条拖动与 400 次显示变更）/ 截图
+.venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py readme_shots   # README 的预览图 -> tests/out/shots/readme/（读图确认后再拷进 docs/）
 .venv/Scripts/python.exe -I -X utf8 tools/emu.py <变体> <时> <分> <秒>    # 原版 ANALOG WM_PAINT 的指针多边形
 .venv/Scripts/python.exe -I -X utf8 tools/test.py mail.protocols mail.wire mail.public   # 邮件检查器：会话对拍 / 假服务器上的套接字与 TLS / 公开服务器只读取问候
 ```
@@ -142,7 +144,7 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
   **先翻转、后旋转**：EXIF 朝向 5 / 7 对应 `Rotate90 | FlipVertical` / `Rotate270 | FlipVertical`
   （`tests/image_file_runner.cpp` 实证；凭印象写的 FlipHorizontal 版把 5 和 7 弄反了）。旋转值是数值不是
   位标志（270° = 3 = 90|180），判"侧躺"要取低两位。新增 WIC 方法前对照 mingw-w64 的 wincodec.h 原文
-  （参考件在 `tests/_scratch/_dl/wic/`，只读、不编译）。
+  （mingw-w64 自带的头文件；本机的参考副本在 `tests/_scratch/_dl/wic/`，只读、不编译）。
 - BMP 永远按不透明显示（GDI 的 LoadImage 从不看它的 alpha 字节，连 BITMAPV4HEADER 的 alpha 掩码也一样），
   其余格式的透明像素落在白底上；判这条规则必须用带 alpha 掩码的 V4 测试图——普通 BI_RGB 的 alpha 字节
   WIC 本来就不理，拿它测等于没测。
@@ -187,7 +189,8 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
   `decode_error`**：断言"orderly 结束"前先 `tls.Shutdown()`。`mail.public` 只读取公开服务器的问候、从不登录；
   网络到不了就 SKIP（本网络 2026-12-09 白天到不了 imap.gmail.com 的 143 / 993，当晚 993 通了、143 仍超时；POP3 一直是通的）。
 - **记住的常量与函数名不可信**：`ISC_RET_STREAM` = 0x8000、`SP_PROT_TLS1_3_CLIENT` = 0x2000、`ApplyControlToken`
-  无 W 版——都错过。往 `sspi_ext.h` 加东西一律对照 `tests/_scratch/_dl/` 里的头文件原文并注明出处；链接器报
+  无 W 版——都错过。往 `sspi_ext.h` 加东西一律对照头文件原文（Windows SDK 的 `sspi.h` 等；本机副本在
+  `tests/_scratch/_dl/`）并注明出处；链接器报
   "未定义"时先 `nm` 看导入库、`objdump -p` 看 DLL 的导出表，再决定补声明还是运行时解析。
 - 邮件检查器的窗口（`src/accessories/mailcheck*`）：
   - 17 帧用 `gdi::load_bitmap(..., CLR_DEFAULT, true)`（保留斑点）：34 帧里有 25 个孤立斑点，原版的窗口区域就是
@@ -259,3 +262,11 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
   一个字节——它们是脚本的输出，再生成工具要逐字节比对。
 - 录制器算吉祥物覆盖率注释要读 `MASCOT.EXE` 的清单：在素材仓的 `disasm/`（找得到素材仓的目录就读），找不到就写
   "未测量"。重录吉祥物向量时素材仓要在手，否则 `mascot_ticks.txt` 的头注会变。
+- **发 release 分五步，各自核验**（回归通过记 exe 哈希 → `tools/package.py` 打包记 zip 哈希 → 推送与 tag → 建 release →
+  回看 tag / 资产 / 下载回来的哈希），不并成一条命令；zip 里只有 `Yukikaze.exe`、`README.txt`（脚本现写）、`LICENSE`。
+  `tools/package.py` 拒绝比源文件旧的构建——控制台测试跑过 `assets.source` 之后素材的 mtime 就比 exe 新（内容没变），
+  所以打包前先重建一次。
+- README 的预览图（`docs/screenshots/` 五张、`docs/img/logo.png`）由 `shoot.py readme_shots` 生成：`clocks.png` 三种语言
+  是同一张（用例里断言了八个时钟的帧逐字节不随语言变），`desk_<lang>.png` 是其余九个配件，`languages.png` 是三语的
+  月历与两个设置对话框。相架里那张"照片"是截图台自己画的（吉祥物的第一帧放在渐变天空上），不是什么真照片。
+  改了外观之后重新生成、**读图**、再拷进 `docs/`。

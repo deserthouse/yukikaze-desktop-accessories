@@ -6,7 +6,7 @@
 
 《戦闘妖精雪風デスクトップアクセサリー》(2003) 的方案 B 原生重制：框架、构建、测试台与全部七类配件
 （指针时钟 ×4、数字时钟 ×4、日历 ×2 含备忘便笺、计算器 ×2、相架 ×2、吉祥物、邮件检查器、启动器）已实现并通过
-自测（真实桌面抽检未做）；剩下 README / CHANGELOG / 许可与 AI 使用声明。
+自测（真实桌面抽检未做）。2026-12-10 起按双仓发布：软件仓 + 素材仓，重制代码 MIT，v2.0.0 的 release 在软件仓。
 
 ## 已拍板的决定
 
@@ -36,6 +36,8 @@
 | 启动器的选型 | 选了就立刻存进 `[launcher] type<n>`（原版只在退出时存）；选到该类没有的变体（如相架的 5 号）点了不启动，与原版一致 | 原版崩溃或被结束后选择丢失；"没有的变体不启动"是原版行为，照搬 |
 | 启动器的菜单与托盘 | 菜单在右键**松开**时出（原版在按下时出）；脸与托盘的菜单直接是"退出"（原版把菜单 105 的**顶层**交给了 `TrackPopupMenu`，用户先看到「だみー ▸」、再点进去才是「終了」；这一层不抄）；点托盘图标把隐藏或最小化的启动器还原并提到前台（原版只调 `SetForegroundWindow`）；按住期间一直画按压图块（原版要 `ODS_SELECTED` 与 `ODS_FOCUS` 同时成立） | 配套取舍，交付时须向用户交代。菜单 105 的形状读自原版资源的原始字（顶层一个 `POPUP|END` 的「だみー」，`終了` 40001 在它下面），原版对 106 / 107 取的是子菜单、对 105 没取（录制的事件序列里没有 `GetSubMenu`）。"松开时出"跟随系统惯例（`WM_CONTEXTMENU`），框架里每个配件的菜单都是这样；与原版"按下时出"在真实桌面上手感有无差别**没有对比过** |
 | 启动器的拖动 | 照原版的 WM_MOVING 规则：拖动中的矩形某一边越过屏幕边缘 5 px 以上就贴齐那条边——先左、上，再右、下；范围是整个虚拟桌面的外接矩形（5 px 随缩放比例换算）。换分辨率或拔了显示器之后，不在任何屏幕上的启动器按同一规则收回主屏，其余按桌面的外接矩形收 | 1886 条拖动向量（5 种屏幕，含窗口比屏幕大的两种）逐条对拍。原版把任务栏矩形算进边距：单屏上结果与之相同，双屏上会把窗口钉死在奇怪的位置（录制实证，不抄）。原版在显示变更时不做任何事，窗口留在已不存在的屏幕上就找不回来 |
+| 许可证 | 重制的代码 MIT（`LICENSE`）；原版的美术、音效与《戦闘妖精雪風》的著作权归原权利人，不在 MIT 之内 | 用户 2026-12-10："许可证按你的建议来" |
+| 发布 | 两个公开仓库，互相链接：软件 `deserthouse/yukikaze-desktop-accessories`（代码、测试、构建工具、文档），素材 `deserthouse/yukikaze-desktop-accessories-assets`（美术与音效、反汇编清单、资源报告、分析脚本）；release 只在软件仓发；README / 描述的格式参照用户的其他仓库，仓库名由我拟订 | 用户 2026-12-10。见"发布（双仓）"一节 |
 
 ## 架构
 
@@ -56,7 +58,7 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
  │                  手写声明在 sspi_ext.h) + app/credstore(凭据库) + app/sound(波形播放)；
  │                  launcher_model(布局/面貌/选型/启动映射/拖动规则，无窗口) + launcher(启动器窗口：起子配件)
  ├─ src/i18n/       strings_{ja,zh,en}.txt -> gen_strings.py -> strings_gen.*（不入库）
- └─ src/res/        manifest(PerMonitorV2, comctl32 v6) · yukikaze.rc · 导出素材(不入库，构建时现导)
+ └─ src/res/        manifest(PerMonitorV2, comctl32 v6) · yukikaze.rc · 导出素材(不入库：构建时从原件导出，或从素材仓取)
 ```
 
 设置：`--settings-dir` > EXE 同目录已有 `yukikaze.ini`（便携）> `%APPDATA%\YukikazeDesktop\`。
@@ -300,11 +302,34 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
 点了没有反应，不启动任何东西；要不要用原版 CD 里的文件重制壁纸 / 拼图，待用户提供文件再说。证据脚本：
 `tools/audit_missing_and_inx.py`（在素材仓 `yukikaze-desktop-accessories-assets`）。
 
+## 发布（双仓，2026-12-10 起）
+
+| 仓库 | 内容 | 远端（公开，`main`） |
+|---|---|---|
+| 软件 | `src/`、`tests/`、`tools/`（构建、测试、录制、打包）、`docs/`（README 的图）、`LICENSE`（MIT）与各文档；**不含**任何原版素材与反汇编成果 | `deserthouse/yukikaze-desktop-accessories` |
+| 素材 | `assets/`（203 个文件）+ `assets.sha256`、`disasm/`（19 份清单）、`reports/`（4 份文本报告）、`art_preview/`（8 张总览图）、`tools/`（17 个分析脚本 + `where.py` / `regenerate.py`）；本机目录 `Projects\yukikaze-desktop-accessories-assets` | `deserthouse/yukikaze-desktop-accessories-assets` |
+
+- 两个仓库的 README 互相链接；release 只在软件仓发。
+- **构建取件**：有原件（`extracted/YUKIKAZE`）就从原件导出；没有就从同级的素材仓目录（或 `YUKIKAZE_ASSETS` /
+  `tools/build.py --assets` 指定的）取，逐文件对 `assets.sha256` 校验，校验不过不动构建目录。两条路构建出的 exe
+  逐字节相同（`assets.source` 测试 + 实测同一个 SHA-256）。
+- **改了导出内容之后**：`tools/export_assets.py --publish ..\yukikaze-desktop-accessories-assets` → 在素材仓跑
+  `tools/regenerate.py`（8 项必须都与提交一致）→ 提交素材仓 → 再提交软件仓。
+- **发 release 的步骤**（分步做、各自核验，不并成一条命令）：① 工作区干净、全量回归通过，记下 exe 的 SHA-256；
+  ② `tools/package.py` 打包（拒绝比源码旧的构建；同样的文件每次打出同样的 zip），记下 zip 的大小与 SHA-256；
+  ③ 提交并推送 `main`，打 tag `v<版本>` 并推送；④ 建 release、上传 zip、写说明（来源提交、文件大小与哈希）；
+  ⑤ 逐项回看：tag 指向的提交、资产清单与大小、下载回来的哈希。
+- 打包进 zip 的只有三样：`Yukikaze.exe`、`README.txt`（中英各一段的快速说明 + 版权声明，由 `tools/package.py` 现写）、
+  `LICENSE`。README 的预览图由 `shoot.py readme_shots` 生成到 `tests/out/shots/readme/`，**读图确认后**再拷进
+  `docs/screenshots/`（五张）与 `docs/img/logo.png`。
+
 ## 测试与验证边界
 
-- **2026-12-10 的全量回归**（同一个构建：`Yukikaze.exe` 39 个源文件，SHA-256 `30f0dc80…`）：控制台 16 项 0 失败 0 跳过；
-  截图台 30 个用例全部 OK——数字时钟 92 帧、月历 74 帧、便笺 40 帧、计算器 573 帧、相架 112 帧、吉祥物 48 帧、邮件
-  检查器 34 帧与 4215 条飞行记录、启动器 48 帧，均 0 不符；备忘流程与导入三语 0 失败。
+- **2026-12-10 15:52 的全量回归**（同一个构建：`Yukikaze.exe` 39 个源文件，SHA-256 `02c934c7…`；跑的时候工作区是拆仓
+  那一笔提交加上 README 一批的未提交改动——只动了文档、截图台的 `readme_shots` 与打包脚本，exe 不受影响）：控制台 17 项
+  0 失败 0 跳过；截图台 31 个用例全部 OK——数字时钟 92 帧、月历 74 帧、便笺 40 帧、计算器 573 帧、相架 112 帧、吉祥物
+  48 帧、邮件检查器 34 帧与 4215 条飞行记录、启动器 44 帧，均 0 不符；备忘流程与导入三语 0 失败。此前的全量回归
+  （当天上午、置灰之前，`30f0dc80…`）是控制台 16 项、截图台 30 个用例。
 - **控制台**：`tools/test.py` → `emu.selftest`（记录器阳性对照 25 项：控制字 0x27F、原版 `__ftol`、
   stdcall 桩参数个数与栈平衡、翻译块缓存、指针几何对独立转写、数字时钟创建与翻页）、
   `golden.analog_hands`（C++ 对原版录制向量 3360 条）、`golden.digital_frames`（4 变体 × 2819 帧，
@@ -366,7 +391,7 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
   只读、滚动条）与 `memo_import`（三种语言的"打开"对话框外观 + `--show import=<文件夹>` 走通选完之后
   的流程），三种语言 0 失败（2026-12-09 15:00 实测）。`mail_flow`（邮件检查器的设置对话框走真实控件：逐字符
   输入、复选框、列表、间隔的框、模态的 OK 与 Cancel；工作线程上的检查对着假服务器），2026-12-09 晚 0 不符。
-  **更正**：当天 08:02（提交 e2f895c）到 15:00 之间
+  **更正**：当天 08:02 到 15:00 之间
   `memo_flow` 在简中下其实是 2 项失败——它拿来比较的"未选中"参考帧是在语言循环外取的、没传 `--lang`，
   一直是日文美术；此前这里写的"三种语言 0 失败"没有实测背书，是错的。
 - **帧文件怎么读（2026-12-09 下午定）**：程序每渲染一帧就把 `--dump` 文件整个替换（写临时文件再改名），
@@ -534,6 +559,15 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
   修复：那个名字进清单；`mail_flow` 与 `mail_shots` 收尾时用 `mail_credentials_left()` 自己数一遍（只认测试自己的账号
   yk / yk2 / bunny / yukikaze），有残留就报不符并清掉；这个自查做过阳性对照。**教训**："跑完应为 0"这条纪律以前只写在
   文档里、靠人手工数，实际没人数——凡是会按 OK 的流程，改完都要数一遍，最好让门禁自己数。
+- **发布准备时的三次失手（2026-12-10，都没进提交）**：
+  - **整份重写一个文件时，`content` 里混进了草稿**：第一版新的 `export_assets.py` 末尾带着没写完的函数、一行占位的
+    `...` 和一段想事情的文字，文件是坏的。写完立刻编译检查（`py_compile`）才抓出来。此后每次 Write 代码之后第一步就是
+    编译 + 找占位残句（`grep -n "\.\.\.\|never true"`），再往下走。
+  - **在 Bash 里顺手写空 heredoc**（`cat > x <<'EOF' EOF`）三次，留下空的临时文件。要建文件只用 Write 工具。
+  - **"逐字节可复现"差点只在本机成立**：分析脚本用文本模式写文件，Windows 上写出 CRLF；git 入库归一成 LF 之后，干净
+    克隆出来的清单与脚本重生成的不一致。改法：脚本显式 `newline="\n"`，再生成工具让子进程的 stdout 不做换行翻译
+    （`sys.stdout.reconfigure(newline='')`），清单与报告在 `.gitattributes` 里标 `-text`。"两次运行输出相同"不等于
+    "克隆之后再生成还相同"——要在提交之后的干净树上再跑一遍。
 
 ## 遗留物（需用户确认后清理）
 
@@ -563,7 +597,14 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
   `_gate_launch_*.log` / `_regress5.log` 几份日志；发布准备留下 `_verinfo.py`（原版的版本信息）、`_gh_recon.py` /
   `_gh_recon2.py` / `_gh_readme.py` 与 `_gh_recon/`（GitHub 现有仓库的格式调研：公开 API 的应答、README 文本，只读）、
   `_forget_leftovers.py` / `_cred_leftover_check.py`（凭据库残留的清理与自查）、`_index_before.txt` / `_vec_before.txt` /
-  `_mascot_rerecord.log`（改导出脚本与录制器之前的指纹和重录日志）。
+  `_mascot_rerecord.log`（改导出脚本与录制器之前的指纹和重录日志）；拆仓一节留下 `_split_capture.py` / `_split_compare.py` /
+  `_move_analysis.py` 与 `_split_check/`（搬迁前后的五次采集，约 28 MB：各脚本的输出、重生成的文件，以及各次
+  `out/hdr/` 里从 `DATA1.CAB` 解出来的 11 个安装引擎文件——**解出来的原版二进制，从未执行**）、
+  `_golden_vectors_full.py`（录制器的临时副本）、`_readme_frames.py` 与 `_readme_mascot_slots.png` /
+  `_readme_mail_slots.png`（给 README 的合成图挑帧）、`_msg_*.txt`（各次提交说明的草稿）、`_console_after_assets.log` /
+  `_console_after_split.log` / `_gate_launch_*.log` / `_mascot_rerecord2.log` / `_regress6.log`、`_gh_fetch.py` 与
+  `_gh_recon/` 里新取的两份 CHANGELOG（参照格式）、`_crlf_check.py`（一个空文件：失手留下的）、从 `tools/` 挪进来的
+  `_tools_art_preview/`（8 张总览图的旧副本）与 `_vision_probe.png` / `_vision_probe_answer.txt`。
 - `build/_mascot_script/settings/`：更早一轮吉祥物脚本测试留下的会话目录（13:44），同属待确认清理。
 - `tests/out/shots/`：`calendar/` 下约 398 个早期会话目录（截图台现已自行清理新会话）、`digital/` 118 项、
   `analog/` 29 项、`calculator/` 下 4 个调试保留的会话目录，`debug_*.png` 调试读图 51 张（已忽略）。各用例的
@@ -571,8 +612,9 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
   `photo/pictures/` 测试图片、`mascot/`（帧总览、缩放、实时、航迹、三语菜单面板）与 `mascot_smoke/`（调窗口时的
   早期读图）、`memo_diag/`（6 张备忘流程诊断图）、`mailcheck/`（帧总览、缩放、实时、航迹、三语菜单面板、三语设置
   对话框）、`launcher/`（`held.png` 脸与前七个按钮按住、`scales.png` 1.5 与 2 倍、`menu_ja/zh/en.png` 三语菜单与提示
-  文字面板、`greyed.png` 置灰的三个按钮 ×5；`missing.png` 是置灰之前的旧图，已过时）；另有 `_launch_try/`（启动器窗口的
-  第一轮读图，4 张，保留）。
+  文字面板、`greyed.png` 置灰的三个按钮 ×5；`missing.png` 是置灰之前的旧图，已过时）、`readme/`（README 预览图的源：
+  `clocks.png` / `desk_ja.png` / `desk_zh.png` / `desk_en.png` / `languages.png` / `logo.png` / `picture.png`，以及头两版
+  留下的 `all_*.png` 与 `clocks_<lang>.png`）；另有 `_launch_try/`（启动器窗口的第一轮读图，4 张，保留）。
 - `build/`：构建输出（已忽略），含 `build/tests/pictures/` 测试图片、几个 `_` 开头的探针 exe（`_mascot_w0.exe`、
   `_chain_probe.exe`、`_tls_probe.exe`、`_tls_probe2.exe`、`_tls_probe3.exe`）、`_sslprobe/`（.NET 小程序的 x64 / x86
   构建）、`_yukikaze.dis` 反汇编，以及 `_gate_control.log` / `_mutants.log` / `_regress*.log` / `_dump_race.log` /
@@ -583,8 +625,10 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
 
 ## 待办（按序）
 
-1. README / CHANGELOG / 许可与 AI 使用声明（版本 2.0.0；代码用什么许可证待用户定）。
-2. 真实桌面抽检（含导入对话框点"打开"、吉祥物与邮件检查器的托盘菜单、邮件检查器的声音与气泡、启动器的提示框 /
-   托盘菜单 / 鼠标拖动 / 启动音）。
-3. 已定夺的小事（2026-12-10）：日历 EXIT、便笺 SAVE / EXIT 的小按钮**保留字母**；启动器三个缺失按钮**置灰**。
-   仍待用户：要不要用原版 CD 里的文件重制壁纸 / 拼图（需要用户提供文件）。
+1. 真实桌面抽检（含导入对话框点"打开"、吉祥物与邮件检查器的托盘菜单、邮件检查器的声音与气泡、启动器的提示框 /
+   托盘菜单 / 鼠标拖动 / 启动音）。这是唯一还没做的验收，只能在用户的真实桌面上由用户来看。
+2. 遗留物等用户确认后清理（见上一节）。
+3. 待用户：要不要用原版 CD 里的文件重制壁纸 / 拼图（需要用户提供文件）。
+4. 没有排期的想法：应用内切换语言的菜单（现在只能用 `--lang` 或 INI 指定）。
+（2026-12-10 已定：日历 EXIT、便笺 SAVE / EXIT 的小按钮**保留字母**；启动器三个缺失按钮**置灰**；许可证 **MIT**；
+双仓发布，release 只在软件仓。）

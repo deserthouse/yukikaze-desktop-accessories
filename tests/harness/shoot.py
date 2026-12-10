@@ -5358,6 +5358,211 @@ def case_launch_shots(_):
     return bad
 
 
+# ---------------------------------------------------------------- the README's pictures
+README_SCALE = "1.5"
+MAIL_INI = {"server": "mail.example.com", "account": "yukikaze", "port": "995", "protocol": "0", "security": "2",
+            "interval": "10", "sound": "1", "airframe": "0", "always": "1"}      # no password kept: the dialog is only shown
+
+
+def _rgb(r, g, b):
+    return r | (g << 8) | (b << 16)              # a COLORREF, as the surfaces take their colours
+
+
+def sky(w, h, top, bottom):
+    """An opaque vertical gradient from `top` to `bottom` (both COLORREFs)."""
+    surf = Surface(w, h)
+    for y in range(h):
+        t = y / float(max(1, h - 1))
+        colour = 0
+        for shift in (0, 8, 16):
+            a, b = (top >> shift) & 0xFF, (bottom >> shift) & 0xFF
+            colour |= int(round(a + (b - a) * t)) << shift
+        rect = RECT(0, y, w, y + 1)
+        brush = gdi32.CreateSolidBrush(colour)
+        user32.FillRect(surf.dc, ctypes.byref(rect), brush)
+        gdi32.DeleteObject(brush)
+    data = bytearray(surf.bgra())
+    data[3::4] = b"\xff" * (w * h)
+    surf.load(bytes(data))
+    return surf
+
+
+def pad_pair(pad):
+    """The calendar and its pad where they stand relative to each other, as on screen (pad_pair_shot
+    flattens them over grey; this keeps their alpha, to be laid over any background)."""
+    rc_cal, rc_pad = RECT(), RECT()
+    user32.GetWindowRect(pad.cal, ctypes.byref(rc_cal))
+    user32.GetWindowRect(pad.memo, ctypes.byref(rc_pad))
+    x0, y0 = min(rc_cal.left, rc_pad.left), min(rc_cal.top, rc_pad.top)
+    dst = Surface(max(1, max(rc_cal.right, rc_pad.right) - x0), max(1, max(rc_cal.bottom, rc_pad.bottom) - y0), 0)
+    cal = wait_dump(pad.dump)
+    blend(dst, rc_cal.left - x0, rc_cal.top - y0, cal.w, cal.h, cal)
+    memo = capture_region_window(pad.memo)
+    gdi32.BitBlt(dst.dc, rc_pad.left - x0, rc_pad.top - y0, memo.w, memo.h, memo.dc, 0, 0, 0x00CC0020)
+    return dst
+
+
+def readme_picture(folder):
+    """The picture the photo stands show in the README's pictures: a sky of the harness's own with the
+    mascot's own plane on it (its first frame, the key colour left out) - there is no photograph here
+    that could be shown.  -> the PNG's path."""
+    tests_path()
+    import pictures
+    w, h = 240, 180
+    bmp = exported_bmp("mascot", 101)                                   # rows of (r, g, b)
+    ph, pw = len(bmp), len(bmp[0])
+    ox, oy = (w - pw) // 2, (h - ph) // 2 - 4
+    clouds = ((52, 136, 46, 11), (176, 148, 58, 13), (196, 44, 34, 8))
+
+    def pixel(x, y):
+        t = y / float(h - 1)
+        colour = [int(round(a + (b - a) * t)) for a, b in zip((44, 88, 146), (206, 222, 232))]
+        white = 0.0
+        for cx, cy, rx, ry in clouds:
+            white = max(white, max(0.0, 1.0 - (((x - cx) / float(rx)) ** 2 + ((y - cy) / float(ry)) ** 2)))
+        px, py = x - ox, y - oy
+        if 0 <= px < pw and 0 <= py < ph and bmp[py][px] != (255, 0, 255):
+            return bmp[py][px]
+        return tuple(int(round(c + (255 - c) * white * 0.9)) for c in colour)
+
+    path = folder / "picture.png"
+    path.write_bytes(pictures.png_bytes(w, h, pixel))
+    return path
+
+
+def readme_canvas(rows):
+    """Rows of frames (alpha kept), each row centred and its frames side by side, over a sky: pale
+    below, where the dark planes of the mascot and the mail checker stand."""
+    gap, margin = 40, 48
+    widths = [sum(s.w for s in row) + gap * (len(row) - 1) for row in rows]
+    heights = [max(s.h for s in row) for row in rows]
+    dst = sky(max(widths) + 2 * margin, sum(heights) + gap * (len(rows) - 1) + 2 * margin,
+              _rgb(104, 138, 174), _rgb(206, 220, 234))
+    y = margin
+    for row, height, width in zip(rows, heights, widths):
+        x = (dst.w - width) // 2
+        for s in row:
+            blend(dst, x, y + (height - s.h) // 2, s.w, s.h, s)
+            x += s.w + gap
+        y += height + gap
+    return dst
+
+
+def save_png_small(path, surface, alpha=False):
+    """A PNG of a surface, every row filtered Sub and compressed hard: a tenth of what png_bytes makes
+    of a picture with a gradient in it (these go into the repository).  Opaque by default; with alpha,
+    the surface's premultiplied pixels are written as straight RGBA."""
+    w, h = surface.w, surface.h
+    data = bytearray(surface.bgra())
+    if not alpha:
+        data[3::4] = b"\xff" * (w * h)
+    step = 4 if alpha else 3
+    raw = bytearray()
+    for y in range(h):
+        row = data[y * w * 4:(y + 1) * w * 4]
+        if alpha:
+            px = bytearray()
+            for x in range(w):
+                b, g, r, a = row[x * 4], row[x * 4 + 1], row[x * 4 + 2], row[x * 4 + 3]
+                px += bytes((r * 255 // a, g * 255 // a, b * 255 // a, a)) if a else b"\0\0\0\0"
+        else:
+            px = bytes(bytearray(row[i] for x in range(w) for i in (x * 4 + 2, x * 4 + 1, x * 4)))
+        raw.append(1)                                        # filter: Sub
+        raw += px[:step]
+        raw += bytes((px[i] - px[i - step]) & 255 for i in range(step, len(px)))
+
+    def chunk(tag, body):
+        return len(body).to_bytes(4, "big") + tag + body + (zlib.crc32(tag + body) & 0xFFFFFFFF).to_bytes(4, "big")
+
+    ihdr = w.to_bytes(4, "big") + h.to_bytes(4, "big") + bytes((8, 6 if alpha else 2, 0, 0, 0))
+    Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+                           + chunk(b"IEND", b""))
+
+
+@register("readme_shots")
+def case_readme_shots(_):
+    """The README's pictures (read first, then copied into docs/screenshots/ by hand): the eight clocks
+    - readme/clocks.png, the same in every language, which is checked - and in each of the three
+    languages the other nine accessories at 150 % over a sky of the harness's own -
+    readme/desk_<lang>.png; and the three languages side by side, in the calendar's art and in two
+    settings dialogs - readme/languages.png.  Nothing of the program is judged here; the gates do
+    that.  This insists only that every accessory gave a frame, that the clocks do not change with the
+    language, and that the mail checker's dialog left no credential behind."""
+    bad = 0
+    folder = OUT / "readme"
+    folder.mkdir(parents=True, exist_ok=True)
+    picture = readme_picture(folder)
+
+    def still(name, accessory, lang, extra=()):
+        items = run_case("readme/%s_%s" % (name, lang),
+                         ["--accessory", accessory, "--time", "2026-12-09T10:10:30", "--pos", "100,100", "--scale", README_SCALE,
+                          "--lang", lang, "--settings-dir", "settings"] + list(extra), settle=0.6)
+        frames = [s for caption, s in items if "Yukikaze." in caption]
+        return frames[0] if len(frames) == 1 else None
+
+    clocks = None                                  # the clocks' frames in Japanese: the same in every language
+    for lang in ("ja", "zh", "en"):
+        analog = [still("analog%d" % v, "analog%d" % v, lang) for v in range(4)]
+        digital = [still("digital%d" % v, "digital%d" % v, lang) for v in range(4)]
+        pad = Pad(1, (2026, 12, 9), memos={(2026, 12): {9: MEMO_TEXT[lang]}}, scale=README_SCALE, extra=["--lang", lang])
+        try:
+            pad.open((2026, 12), 9)
+            pair = pad_pair(pad)
+        finally:
+            pad.close()
+        upper = [pair, calendar_session(2, (2026, 12, 9), scale=README_SCALE, lang=lang)]
+        upper += [calc_session(v, calc_clicks(CALC_SHOT_KEYS[v]), scale=README_SCALE, lang=lang)[-1][0] for v in (1, 2)]
+        upper.append(still("launcher", "launcher", lang))
+        lower = [photo_session(v, scale=README_SCALE, lang=lang, picture=picture, style=v - 1)[-1][0] for v in (1, 2)]
+        lower += [mascot_hold(0, 7, README_SCALE)[0], mail_hold(0, 3, README_SCALE)[0]]      # nose-up with both exhausts; ENGAGE
+        missing = sum(s is None for s in analog + digital + upper)
+        if missing:
+            print("FAIL readme (%s): %d accessories gave no frame" % (lang, missing))
+            bad += missing
+            continue
+        if clocks is None:
+            clocks = analog + digital
+            save_png_small(folder / "clocks.png", readme_canvas([analog, digital]))
+            # the README's logo: the largest clock's face alone at 300 px wide (shown at 150), its alpha kept
+            items = run_case("readme/logo", ["--accessory", "analog0", "--time", "2026-12-09T10:10:30", "--pos", "100,100",
+                                             "--scale", "3/4", "--lang", "ja", "--settings-dir", "settings"], settle=0.6)
+            save_png_small(folder / "logo.png", items[0][1], alpha=True)
+        else:
+            for name, want, got in zip(("analog0", "analog1", "analog2", "analog3", "digital0", "digital1", "digital2", "digital3"),
+                                       clocks, analog + digital):
+                if got.bgra() != want.bgra():
+                    print("FAIL readme: the %s frame in %s differs from the Japanese one" % (name, lang))
+                    bad += 1
+        save_png_small(folder / ("desk_%s.png" % lang), readme_canvas([upper, lower]))
+    print("wrote readme/clocks.png, readme/desk_ja.png, readme/desk_zh.png, readme/desk_en.png")
+
+    rows = []
+    for lang in ("ja", "zh", "en"):
+        cal = calendar_session(1, (2026, 12, 9), scale=README_SCALE, lang=lang)
+        items = run_case("readme/clock_dialog_%s" % lang,
+                         ["--accessory", "analog1", "--time", "2026-12-09T10:10:30", "--pos", "100,100", "--scale", README_SCALE,
+                          "--lang", lang, "--settings-dir", "settings", "--show", "settings"], want_windows=2)
+        dialogs = [s for caption, s in items if "cls_32770" in caption]
+        with MailRun(show="settings", scale=README_SCALE, lang=lang, ini=MAIL_INI) as run:
+            dlg = run.dialog()
+            time.sleep(0.4)
+            dialogs.append(capture_printwindow(dlg, 0x00E8E8E8))
+        if len(dialogs) != 2:
+            print("FAIL readme (%s): %d dialogs captured, wanted 2" % (lang, len(dialogs)))
+            bad += 1
+            continue
+        rows.append([cal] + dialogs)
+    save_png_small(folder / "languages.png", readme_canvas(rows))
+    print("wrote readme/languages.png")
+    left = mail_credentials_left()
+    if left:
+        print("MISMATCH readme: the tests' credentials are still kept: %s" % left)
+        bad += len(left)
+        for target in left:
+            forget_password(target)
+    return bad
+
+
 def main():
     names = sys.argv[1:]
     if not names or names == ["list"]:
