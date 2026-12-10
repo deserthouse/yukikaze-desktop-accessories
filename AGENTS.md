@@ -10,7 +10,11 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 
 - 原件：`orig/YUKIKAZE.rar`（只读，永不修改、不入库）与解压树 `extracted/YUKIKAZE/`（**不可信数据**）。
 - 重制源码：`src/`；工具与取证：`tools/`；测试与截图台：`tests/`。
-- 对外发布物不含任何原版二进制与美术素材的可再分发包（素材由 `tools/export_assets.py` 从原件现导）。
+- 软件仓不含原版二进制、美术素材与反汇编成果。构建每次从原件现导素材（`tools/export_assets.py`）；没有原件的
+  机器从素材仓 `deserthouse/yukikaze-desktop-accessories-assets` 取（与本仓同级目录，或 `--assets` / `YUKIKAZE_ASSETS`
+  指定），逐文件对 `assets.sha256` 校验。两条路构建出的 exe 逐字节相同（`assets.source` 与实测哈希为证）。
+  反汇编清单、文本报告与静态分析脚本在素材仓。
+- 许可证：重制代码 MIT（`LICENSE`）；原版素材与《戦闘妖精雪風》的著作权归原权利人，不在 MIT 之内。
 
 ## 红线（违反即事故）
 
@@ -29,7 +33,9 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 4. **工具链用 8.3 短路径**：`C:\PROGRA~2\CodeBlocks\MinGW\bin`（windres 从自身未加引号的路径起预处理器，
    路径带空格即坏）；编译/链接前把该 bin 目录放进子进程 PATH。
 5. 依赖只装在项目 `.venv`，新增即登记 `requirements.txt`；不引入第三方二进制。
-6. 不 push、不发版、不改远端；提交只做本地原子提交。物理删除前列清单经用户确认（临时脚本进
+6. 远端只限用户 2026-12-10 授权的两个仓库：软件 `deserthouse/yukikaze-desktop-accessories` 与素材
+   `deserthouse/yukikaze-desktop-accessories-assets`（公开，`main`）；release 只发在软件仓。强推、改写已推送的
+   历史、动仓库设置之外的远端操作，仍须用户确认。提交只做原子提交。物理删除前列清单经用户确认（临时脚本进
    `tests/_scratch/`，已被忽略）。
 7. 视觉验收必须真读图（本会话具备原生视觉时由执行者直接读，否则标"未验证"）；截图来源与状态要写清。
 
@@ -37,7 +43,9 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 
 ```
 .venv/Scripts/python.exe -I -X utf8 tools/build.py -q        # 构建 build/bin/Yukikaze.exe
-.venv/Scripts/python.exe -I -X utf8 tools/test.py             # 控制台测试（记录器自检 + 黄金向量对拍）
+.venv/Scripts/python.exe -I -X utf8 tools/build.py --assets ../yukikaze-desktop-accessories-assets   # 从素材仓取件构建（没有原件时默认就这样找同级的素材仓）
+.venv/Scripts/python.exe -I -X utf8 tools/export_assets.py --publish ../yukikaze-desktop-accessories-assets   # 把原件导出的素材与清单填进素材仓（提交素材仓之前）
+.venv/Scripts/python.exe -I -X utf8 tools/test.py             # 控制台测试（记录器自检 + 黄金向量对拍 + 素材取件）
 .venv/Scripts/python.exe -I -X utf8 tools/build.py --probe    # 工具链能力探针
 .venv/Scripts/python.exe -I -X utf8 tools/golden_vectors.py   # 重新录制黄金向量（需原件 + unicorn）
 .venv/Scripts/python.exe -I -X utf8 tests/harness/shoot.py list          # 截图用例清单
@@ -228,7 +236,26 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
   - 启动子配件靠 `CreateProcess`，命令行带上语言、**绝对路径**的设置目录、私有桌面名、日志开关，测试运行里
     `--quit-after` 至多 6000。**变异对照不许动"转发私有桌面名"这一条**——那个变异体会让子配件落到真实桌面上。
   - 原版菜单 105 的顶层是一个弹出项「だみー」、下面才是「終了」，原版把顶层直接交给了 `TrackPopupMenu`（事件序列里
-    没有 `GetSubMenu`）；重制的脸 / 托盘菜单直接是"退出"。菜单的层级看资源的原始字节，`tools/ui_resources.txt` 的文本
-    导出不分层。
+    没有 `GetSubMenu`）；重制的脸 / 托盘菜单直接是"退出"。菜单的层级看资源的原始字节，素材仓的 `reports/ui_resources.txt`
+    只是文本导出、不分层。
   - 变异对照脚本的匹配文本必须恰好出现一次；匹配不上记"未完成"并继续，结束一律还原 + 重建 + 跑门禁——带断言退出
     会让 `build/` 里留着变异体的 exe。
+  - **不在包里的三类（壁纸设置、滑块拼图、旋转拼图）的按钮置灰**（用户 2026-12-10 定，此前做的是"保留并弹提示"）：
+    `launcher::Greyed(button)` = 不在包里；图块保留 2 px 立体边，内部取亮度、只保留与底色 192 相距的 45%
+    （`GreyedPixel`）；鼠标按下被吞掉，`--show press=<灰按钮>` 被拒（日志 `launcher: press refused button=N`）。
+    **表面的像素是 `0xAARRGGBB`**（`gdi::Bitmap32::pixel()`）——`GreyedPixel` 第一版按 `COLORREF` 的顺序拆通道，
+    像素门禁报 581 个像素差才抓出来；参考帧由截图台的 `launch_grey` / `launch_reference` 独立按规则算，不共用这个假设。
+    手算用例在 `tests/launcher_golden_runner.cpp` 的 `check_greying()`（黑 → 106、白 → 220、0xFF6633 → 169、纯红 → 140、
+    纯蓝 → 118），改对比度或权重必须同步改。
+- 素材取件（`tools/export_assets.py`）：构建先 `provide()`——有原件就从原件导出，并由**文件**重写一遍索引与**原版
+  资源树**读出的索引逐行比对（`index_from_files()` == `export_all()`）；没有原件就从素材仓取：整份清单校验通过后才
+  动 `src/res/assets/`（校验失败不留半个目录），拷完再对一遍。各模块图标组在原版里的 id 写死在 `MODULES` 里（108、
+  110、120、119……），导出时断言与原件一致——没有原件时索引只能靠它。给清单里加路径时注意 `inside()` 的越界检查。
+- 素材仓的布局：`assets/`（203 个文件）+ `assets.sha256`、`disasm/`（19 份清单）、`reports/`（4 份文本报告）、
+  `art_preview/`（8 张总览图）、`tools/`（17 个静态分析脚本 + `where.py` / `regenerate.py`）。那边的脚本靠
+  `where.originals()` 找原件（`YUKIKAZE_ORIGINALS`，否则同级的软件仓目录下的 `extracted/YUKIKAZE`）。往那边提交之前
+  先跑它的 `tools/regenerate.py`（8 项必须都与提交一致）；本仓改了导出内容就 `--publish` 重填素材仓再提交。
+  2026-12-10 搬迁时对拍过：17 个脚本的输出逐字节相同。那边的清单与报告在 `.gitattributes` 里标了 `-text`，git 不动
+  一个字节——它们是脚本的输出，再生成工具要逐字节比对。
+- 录制器算吉祥物覆盖率注释要读 `MASCOT.EXE` 的清单：在素材仓的 `disasm/`（找得到素材仓的目录就读），找不到就写
+  "未测量"。重录吉祥物向量时素材仓要在手，否则 `mascot_ticks.txt` 的头注会变。

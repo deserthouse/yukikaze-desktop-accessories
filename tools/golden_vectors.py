@@ -1438,10 +1438,10 @@ def mascot_step_lines():
 
 
 def mascot_listing():
-    """The listing of MASCOT.EXE if one is at hand, else None: where the assets repository keeps it
-    (disasm/MASCOT.asm - that repository is found as the build finds it), or under tools/disasm."""
-    folders = [ROOT / "tools"] + ([export_assets.repository_folder()] if export_assets.repository_folder() else [])
-    for folder in folders:
+    """The listing of MASCOT.EXE if one is at hand, else None: in a checkout of the assets repository
+    (disasm/MASCOT.asm - that repository is found as the build finds it)."""
+    folder = export_assets.repository_folder()
+    if folder:
         listing = folder / "disasm" / "MASCOT.asm"
         if listing.is_file():
             return listing
