@@ -620,7 +620,7 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
   `_gh_recon/` 里新取的两份 CHANGELOG（参照格式）、`_crlf_check.py`（一个空文件：失手留下的）、从 `tools/` 挪进来的
   `_tools_art_preview/`（8 张总览图的旧副本）与 `_vision_probe.png` / `_vision_probe_answer.txt`；发布一节留下
   `_backup/`（重写历史之前的完整历史 `yukikaze-before-rewrite.bundle` 与 `_before.txt`——**确认远端与本地都完好之前
-  不要删**）、`_clone_check/`（两个仓库的干净克隆，软件克隆里还有一次构建的 `build/`，共约 40 MB）、`_dl_release/`
+  不要删**）、`_clone_check/`（两个仓库的干净克隆，软件克隆里还有一次构建的 `build/`，共约 89 MB）、`_dl_release/`
   （发布后下载回来的 zip）、`_logo_check.py` / `_package_readme.txt` / `_release_notes.md` / `_release_view.txt` /
   `_gh_tree_check.py` / `_gh_release_body.py` / `_paths_ever.txt` / `_paths_now.txt` / `_split_paths.txt`。
 - `build/_mascot_script/settings/`：更早一轮吉祥物脚本测试留下的会话目录（13:44），同属待确认清理。
