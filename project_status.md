@@ -310,7 +310,8 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
 | 素材 | `assets/`（203 个文件）+ `assets.sha256`、`disasm/`（19 份清单）、`reports/`（4 份文本报告）、`art_preview/`（8 张总览图）、`tools/`（17 个分析脚本 + `where.py` / `regenerate.py`）；本机目录 `Projects\yukikaze-desktop-accessories-assets` | `deserthouse/yukikaze-desktop-accessories-assets` |
 
 - 两个仓库的 README 互相链接；release 只在软件仓发。
-- **已发布**（2026-12-10）：软件仓 <https://github.com/deserthouse/yukikaze-desktop-accessories>（`main` 50 个提交）与
+- **已发布**（2026-12-10）：软件仓 <https://github.com/deserthouse/yukikaze-desktop-accessories>（`main`，首次推送 50 个
+  提交）与
   素材仓 <https://github.com/deserthouse/yukikaze-desktop-accessories-assets>（提交 `c068ec3`），都是公开仓、默认分支
   `main`、GitHub 识别为 MIT；推送后逐个文件核过，远端每个 blob 的哈希与本地提交一致（软件 155 个、素材 260 个）。
   release [`v2.0.0`](https://github.com/deserthouse/yukikaze-desktop-accessories/releases/tag/v2.0.0) 的 tag 指向提交
