@@ -29,13 +29,14 @@ protected:
 
 private:
     bool LoadArt();
-    // One blit of the plan on the colour channels of an opaque frame; past the bitmap nothing changes
-    void Draw(int x, int y, int w, int h, const gdi::Bitmap32& src, int sx, int sy);
+    // One blit of the plan on the colour channels of an opaque frame; past the bitmap nothing changes;
+    // greyed: the interior of the tile in grey, its bevel as it is
+    void Draw(int x, int y, int w, int h, const gdi::Bitmap32& src, int sx, int sy, bool greyed = false);
     void Compose();                               // frame_ := the background, then every button's face
     void Refresh();                               // Compose, show, and tell the log what is on display
     void SetTooltips();                           // a tooltip for each button, at the scale shown
     void Launch(int button);                      // a click on a button: start its accessory
-    void Tell(i18n::StrId text_id, int button, unsigned long error);   // a message box of the app's own
+    void TellFailed(int button, unsigned long error);     // could not be started: a message box of the app's own
     // The screenshot harness: every drag line of a vectors file, asked of this window (WM_MOVING)
     void DragScript(const std::wstring& path);
 

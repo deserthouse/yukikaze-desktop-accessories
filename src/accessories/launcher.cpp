@@ -145,7 +145,9 @@ bool Launcher::LoadArt() {
     return frame_.create(launcher::kWidth, launcher::kHeight);
 }
 
-void Launcher::Draw(int x, int y, int w, int h, const gdi::Bitmap32& src, int sx, int sy) {
+// One blit of a plan on the colour channels of an opaque frame; past the bitmap nothing changes.
+// `greyed`: the interior of the tile in grey (launcher::GreyedPixel), its bevel as it is.
+void Launcher::Draw(int x, int y, int w, int h, const gdi::Bitmap32& src, int sx, int sy, bool greyed) {
     for (int j = 0; j < h; j++) {
         const int ty = y + j, ssy = sy + j;
         if (ty < 0 || ty >= frame_.height() || ssy < 0 || ssy >= src.height())
@@ -154,23 +156,28 @@ void Launcher::Draw(int x, int y, int w, int h, const gdi::Bitmap32& src, int sx
             const int tx = x + i, ssx = sx + i;
             if (tx < 0 || tx >= frame_.width() || ssx < 0 || ssx >= src.width())
                 continue;
-            frame_.set_pixel(tx, ty, 0xFF000000 | (src.pixel(ssx, ssy) & 0xFFFFFF));
+            const unsigned colour = src.pixel(ssx, ssy) & 0xFFFFFF;
+            const bool inside = greyed && i >= launcher::kBevel && i < w - launcher::kBevel && j >= launcher::kBevel
+                                && j < h - launcher::kBevel;
+            frame_.set_pixel(tx, ty, 0xFF000000 | (inside ? launcher::GreyedPixel(colour) : colour));
         }
     }
 }
 
 // The original's WM_PAINT (the background, whole) and, over it, what each of its ten child buttons
-// painted itself: its tile of the shown sheet - of the pressed sheet while it is held.
+// painted itself: its tile of the shown sheet - of the pressed sheet while it is held.  A button whose
+// kind is not in the archive is shown greyed, from the shown sheet: it is never held.
 void Launcher::Compose() {
     if (frame_.empty())
         return;
     const launcher::Blit back = launcher::Background();
     Draw(back.x, back.y, back.w, back.h, background_, back.sx, back.sy);
     for (int button = 0; button < launcher::kButtons; button++) {
-        const bool held = press_.looks_pressed(button + 1);
+        const bool greyed = launcher::Greyed(button);
+        const bool held = !greyed && press_.looks_pressed(button + 1);
         const launcher::Blit face = launcher::Face(button, held);
         const launcher::Rect place = launcher::ButtonRect(button);
-        Draw(place.x, place.y, face.w, face.h, held ? pressed_ : shown_, face.sx, face.sy);
+        Draw(place.x, place.y, face.w, face.h, held ? pressed_ : shown_, face.sx, face.sy, greyed);
     }
 }
 
@@ -222,17 +229,17 @@ void Launcher::SetTooltips() {
     }
 }
 
-void Launcher::Tell(i18n::StrId text_id, int button, unsigned long error) {
-    std::wstring text = i18n::Fmt(text_id, i18n::Tr(kNames[button]), error);
-    app::Log(L"launcher: message icon=%s text=%s", text_id == i18n::S_launch_failed ? L"error" : L"information", text.c_str());
-    app::MessageDlg(hwnd(), text.c_str(), i18n::Tr(Title()),
-                    (text_id == i18n::S_launch_failed ? MB_ICONERROR : MB_ICONINFORMATION) | MB_OK);
+// What is said when an accessory could not be started
+void Launcher::TellFailed(int button, unsigned long error) {
+    const std::wstring text = i18n::Fmt(i18n::S_launch_failed, i18n::Tr(kNames[button]), error);
+    app::Log(L"launcher: message icon=error text=%s", text.c_str());
+    app::MessageDlg(hwnd(), text.c_str(), i18n::Tr(Title()), MB_ICONERROR | MB_OK);
 }
 
 // A click on a button starts the accessory its kind has selected, as the original started its EXE with
 // ShellExecute.  A kind with one program starts it whatever the ini says; one with several does nothing
-// for a variant it has not (the original's).  The wallpaper and the two puzzles were not in the archive:
-// the user is told so instead of seeing the shell fail to find a program.
+// for a variant it has not (the original's).  (The buttons whose kinds are not in the archive are greyed
+// and never come here: a press on one is swallowed in OnMessage.)
 void Launcher::Launch(int button) {
     const int type = types_[button];
     std::string file, folder;
@@ -244,11 +251,6 @@ void Launcher::Launch(int button) {
     }
     app::Log(L"launcher: click button=%d type=%d accessory=%s original=%s in %s", button, type, name.c_str(),
              Widen(file).c_str(), Widen(folder).c_str());
-    if (!launcher::InArchive(button)) {
-        app::Log(L"launcher: not in the archive button=%d", button);
-        Tell(i18n::S_launch_missing, button, 0);
-        return;
-    }
     wchar_t path[MAX_PATH * 2];
     const DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH * 2);
     const std::wstring exe = (n > 0 && n < MAX_PATH * 2) ? std::wstring(path, n) : std::wstring(L"Yukikaze.exe");
@@ -264,7 +266,7 @@ void Launcher::Launch(int button) {
     if (!CreateProcessW(exe.c_str(), &line[0], NULL, NULL, FALSE, 0, NULL, app::exe_dir().c_str(), &si, &pi)) {
         const DWORD error = GetLastError();
         app::Log(L"launcher: not started error=%lu", error);
-        Tell(i18n::S_launch_failed, button, error);
+        TellFailed(button, error);
         return;
     }
     CloseHandle(pi.hThread);
@@ -285,9 +287,15 @@ void Launcher::OnCreated() {
         types_[button] = settings::GetInt(section().c_str(), key, launcher::DefaultType(button));
     }
     SetTooltips();
-    // The screenshot harness: "--show press=<n>" holds button n down, as the mouse would
-    if (app::opt().show.compare(0, 6, L"press=") == 0)
-        press_.down(_wtoi(app::opt().show.c_str() + 6) + 1);
+    // The screenshot harness: "--show press=<n>" holds button n down, as the mouse would (a greyed one
+    // takes no press: said so, and left as it is)
+    if (app::opt().show.compare(0, 6, L"press=") == 0) {
+        const int button = _wtoi(app::opt().show.c_str() + 6);
+        if (launcher::Greyed(button))
+            app::Log(L"launcher: press refused button=%d", button);
+        else
+            press_.down(button + 1);
+    }
     Refresh();
     // ...and "--show moving=<launcher_frames.txt>" asks the window, for every drag line of the vectors,
     // where it may be dragged to
@@ -426,9 +434,14 @@ bool Launcher::OnMessage(UINT msg, WPARAM, LPARAM lp, LRESULT* result) {
     const POINT p = app::ToLogical(at);
     const int under = launcher::ButtonAt(p.x, p.y) + 1;             // 0 = no button
     switch (msg) {
-    // (a quick second click arrives as WM_LBUTTONDBLCLK: on a button it is a second press)
+    // (a quick second click arrives as WM_LBUTTONDBLCLK: on a button it is a second press; a greyed one
+    // takes no press at all)
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK:
+        if (under > 0 && launcher::Greyed(under - 1)) {
+            *result = 0;
+            return true;
+        }
         press_.down(under);
         if (press_.pressed()) {                  // the button shows pressed until it is released
             SetCapture(hwnd());

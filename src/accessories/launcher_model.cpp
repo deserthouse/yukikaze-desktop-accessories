@@ -129,6 +129,28 @@ bool InArchive(int button) {
     return button >= 0 && button <= kPhotoStand;
 }
 
+bool Greyed(int button) {
+    return !InArchive(button);
+}
+
+namespace {
+
+// x * num / den, halves rounded away from zero (as MulDiv rounds)
+int scaled(int x, int num, int den) {
+    const int sign = x < 0 ? -1 : 1;
+    return sign * (x * sign * num + den / 2) / den;
+}
+
+}  // namespace
+
+unsigned GreyedPixel(unsigned colour) {
+    const int red = (colour >> 16) & 0xFF, green = (colour >> 8) & 0xFF, blue = colour & 0xFF;
+    const int lum = (77 * red + 151 * green + 28 * blue) >> 8;          // the weights add up to 256
+    const int face = kButtonFace & 0xFF;
+    const int value = face + scaled(lum - face, kGreyedContrast, 100);
+    return static_cast<unsigned>(value | (value << 8) | (value << 16));
+}
+
 void Dragged(Edges* window, const Edges& bounds, int margin) {
     if (window->left < bounds.left + margin) {
         window->right += bounds.left - window->left;

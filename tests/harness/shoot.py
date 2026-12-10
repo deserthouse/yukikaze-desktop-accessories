@@ -4404,13 +4404,12 @@ LAUNCH_CLICK = re.compile(r"launcher: click button=(\d+) type=(-?\d+) accessory=
 LAUNCH_NOTHING = re.compile(r"launcher: click button=(\d+) type=(-?\d+) -> nothing")
 LAUNCH_COMMAND = re.compile(r"launcher: command (.*)$")
 LAUNCH_STARTED = re.compile(r"launcher: started pid=(\d+) accessory=(\S+)$")
-LAUNCH_MISSING = re.compile(r"launcher: not in the archive button=(\d+)$")
-LAUNCH_MESSAGE = re.compile(r"launcher: message icon=(\w+) text=(.*)$")
 LAUNCH_SELECT = re.compile(r"launcher: select button=(\d+) entry=(\d+) type=(\d+)$")
 LAUNCH_RECT = r"(-?\d+),(-?\d+),(-?\d+),(-?\d+)"
 LAUNCH_DRAG = re.compile(r"launcher: drag from=" + LAUNCH_RECT + " to=" + LAUNCH_RECT + " bounds=" + LAUNCH_RECT + "$")
 LAUNCH_DISPLAY = re.compile(r"launcher: display change from=" + LAUNCH_RECT + " to=" + LAUNCH_RECT + " bounds=" + LAUNCH_RECT + "$")
 LAUNCH_TRAY = re.compile(r"launcher: tray event=(\d+) raised$")
+LAUNCH_PRESS_REFUSED = re.compile(r"launcher: press refused button=(\d+)$")
 LAUNCH_POPUP = re.compile(r"popup menu built: (\d+) items")
 LAUNCH_DRAGS = re.compile(r"launcher: drags asked: (\d+)$")
 _launch_oracle = None
@@ -4509,10 +4508,28 @@ def launch_oracle():
     return _launch_oracle
 
 
+# The three kinds that are not in the archive - wallpaper, sliding puzzle, round puzzle - are shown greyed
+# out and take no presses: the remake's own terms (launcher::Greyed, GreyedPixel), nothing the vectors say
+LAUNCH_GREYED = (7, 8, 9)
+LAUNCH_FACE, LAUNCH_GREY_CONTRAST, LAUNCH_BEVEL = 192, 45, 2
+
+
+def launcher_greyed(button):
+    return button in LAUNCH_GREYED
+
+
+def launch_grey(red, green, blue):
+    """A pixel of a greyed tile's interior: its luminance, kept LAUNCH_GREY_CONTRAST per cent of its distance
+    from the button face's colour (the app's rule written again, to compare with)."""
+    lum = (77 * red + 151 * green + 28 * blue) >> 8
+    return muldiv(lum - LAUNCH_FACE, LAUNCH_GREY_CONTRAST, 100) + LAUNCH_FACE
+
+
 def launch_reference(held=-1):
     """The ORIGINAL's launcher with button `held` pressed (-1: none): its WM_PAINT and, over it, what each
     of its ten buttons painted itself (WM_DRAWITEM - the one held asked with ODS_SELECTED and ODS_FOCUS
-    both, as a click left it) - run by the emulator, the blits applied to the exported bitmaps.
+    both, as a click left it) - run by the emulator, the blits applied to the exported bitmaps.  The three
+    buttons whose kinds are not in the archive are greyed in the result, and never pressed.
     -> (w, h, rows of (b, g, r, a))."""
     oracle = launch_oracle()
     module = "launcher"
@@ -4520,8 +4537,15 @@ def launch_reference(held=-1):
     for b in oracle.message(0x000F):
         blit_into(frame, module, b)
     for button, (_id, x, y, _w, _h, _text) in enumerate(oracle.buttons()):
-        for b in oracle.draw_item(button, 0x11 if button == held else 0):
+        pressed = 0x11 if button == held and not launcher_greyed(button) else 0
+        for b in oracle.draw_item(button, pressed):
             blit_into(frame, module, (x + b.x, y + b.y, b.w, b.h, b.bmp, b.sx, b.sy, b.rop))
+        if launcher_greyed(button):                     # the bevel as it is, the interior in grey
+            for fy in range(y + LAUNCH_BEVEL, y + 24 - LAUNCH_BEVEL):
+                for fx in range(x + LAUNCH_BEVEL, x + 24 - LAUNCH_BEVEL):
+                    red, green, blue = frame[fy][fx]               # (the frame's pixels are (r, g, b))
+                    v = launch_grey(red, green, blue)
+                    frame[fy][fx] = (v, v, v)
     return frame_rows(frame)
 
 
@@ -4783,7 +4807,9 @@ def case_launch_exact(_):
 
     1. Its face, button by button: none held, and each of the ten held - against the original's window
        (its WM_PAINT and what each of its buttons painted itself, run by the emulator), pixel for pixel;
-       and held through the mouse: pressed on the button, let go off it, which is no click.
+       and held through the mouse: pressed on the button, let go off it, which is no click.  The three
+       buttons whose kinds are not in the archive are greyed (the original's tiles, their interior in grey
+       by a rule of the remake's own) and take no press.
     2. The shape of its window: every pixel's hit test, against the buttons the original made.
     3. At 150 % and 200 %: the right size, the tooltips over the right places, and a button held
        changing nothing outside that button.
@@ -4812,6 +4838,18 @@ def case_launch_exact(_):
         for button in range(10):
             x, y = run.centre(button)
             run.post(WM_LBUTTONDOWN, x, y, 1)
+            if launcher_greyed(button):
+                # greyed: the press is swallowed - no account of a frame says it is held, the frame is the one at rest
+                before = len(run.states())
+                time.sleep(0.3)
+                frame, state = settled(run.dump, lambda: run.states())
+                if any(s["held"] == button for s in run.states()[before:]):
+                    print("MISMATCH launcher: button %d is greyed, and yet it was held" % button)
+                    bad += 1
+                shots.append((frame, state, -1, "button %d, greyed: pressed, and nothing happens" % button))
+                run.post(WM_LBUTTONUP, x, y)
+                time.sleep(0.05)
+                continue
             shots.append(run.settle(button) + (button, "button %d held" % button))
             run.post(WM_MOUSEMOVE, 12, 29)                  # off the button, onto the face
             shots.append(run.settle(-1) + (-1, "button %d, the cursor off it" % button))
@@ -4850,7 +4888,15 @@ def case_launch_exact(_):
                 print("MISMATCH launcher at %s: the tooltips are %s" % (scale, tips))
                 bad += 1
         fw, fh = muldiv(w, *launch_scale(scale)), muldiv(h, *launch_scale(scale))
-        for button in (0, 4, 5, 9):
+        # a greyed button takes no press, not even from "--show press=": said so, and the frame is the one at rest
+        with LaunchRun(scale=scale, extra=["--show", "press=9"]) as run:
+            refused = (run.frame.bgra() == base, run.state["held"], run.wait_log(LAUNCH_PRESS_REFUSED, 1)[-1].group(1))
+        frames += 1
+        if refused != (True, -1, "9"):
+            print("MISMATCH launcher at %s: --show press=9, a greyed button: frame as at rest %s, held %s, refused %s" % (
+                scale, refused[0], refused[1], refused[2]))
+            bad += 1
+        for button in (0, 4, 5, 6):
             with LaunchRun(scale=scale, extra=["--show", "press=%d" % button]) as run:
                 got = run.frame.bgra()
                 held_state = run.state
@@ -5039,16 +5085,15 @@ def case_launch_flow(_):
        Yukikaze.exe, on the same desktop, with the launcher's language, settings folder and log - which
        shows itself, logs where it is, and ends by itself (a test run only ever starts test runs).
     2. What starts follows the variant chosen in the menu.
-    3. The wallpaper and the two puzzles, which are not in the archive: a message box of the app's own
-       says so - the strings' text, in each of the three languages, the box dismissed with its button -
-       and nothing starts.
+    3. The wallpaper and the two puzzles, which are not in the archive: their buttons are greyed out, and a
+       press on one does nothing - no click logged, nothing started, no box.
     4. Dragged: the rectangle the system proposes (WM_MOVING) is left where the original's rule leaves
        it, on this screen - every drag of the vectors through the real window.  Told that the display
        changed, a launcher put wherever the vectors put one is brought where a drag could have left it
        (the original did nothing there: one left off every screen stayed lost).
     Returns the number of mismatches (0 = pass)."""
     v = launch_vectors()
-    bad = starts = boxes = 0
+    bad = starts = 0
     exe = str(EXE)
     # 1. the seven kinds that are in the archive  (menus are logged, not opened: opened, one would block
     #    the app's thread for good on a private desktop)
@@ -5106,34 +5151,23 @@ def case_launch_flow(_):
         elif process_exit_code(pid, LAUNCH_CHILD_MS / 1000.0 + 5) != 0:
             print("MISMATCH launcher: calendar2 did not end by itself")
             bad += 1
-    # 3. the kinds that are not in the archive
-    for lang in ("ja", "zh", "en"):
-        texts = strings(lang)
-        with LaunchRun(lang=lang) as run:
-            for button in (7, 8, 9):
-                # (each line is waited for beyond the boxes before it: a count of one would be satisfied
-                # by the last button's lines before this box is there)
-                missing = len(run.wait_log(LAUNCH_MISSING, 0))
-                messages = len(run.wait_log(LAUNCH_MESSAGE, 0))
-                run.post(WM_LBUTTONDOWN, *run.centre(button), wparam=1)
-                run.settle(button)
-                run.post(WM_LBUTTONUP, *run.centre(button))          # the box that comes blocks the message loop: no settle after
-                m = run.wait_log(LAUNCH_MISSING, missing + 1)[-1]
-                said = run.wait_log(LAUNCH_MESSAGE, messages + 1)[-1]
-                dlg = run.dialog()
-                caption, shown = describe(dlg)[1], run.dialog_text(dlg)
-                boxes += 1
-                want = texts["launch.missing"] % texts["accessory." + LAUNCH_LABELS[button]]
-                if int(m.group(1)) != button or said.group(1) != "information" or said.group(2) != want or shown != want \
-                        or caption != texts["title.launcher"] or run.child_starts():
-                    print("MISMATCH launcher (%s), button %d: the box %r says %r, logged %r; wanted %r" % (
-                        lang, button, caption, shown, said.group(0), want))
-                    bad += 1
-                if not run.answer(dlg):
-                    print("MISMATCH launcher (%s), button %d: the box did not go" % (lang, button))
-                    bad += 1
-            if run.app.proc.poll() is not None:
-                print("MISMATCH launcher (%s): it ended during the boxes (code %s)" % (lang, run.app.proc.returncode))
+    # 3. the kinds that are not in the archive: their buttons are greyed, and a press on one does nothing -
+    #    no click logged, nothing started, no box, the frame as it was at rest
+    presses = 0
+    with LaunchRun() as run:
+        rest = run.frame.bgra()
+        for button in LAUNCH_GREYED:
+            run.post(WM_LBUTTONDOWN, *run.centre(button), wparam=1)
+            time.sleep(0.3)
+            run.post(WM_LBUTTONUP, *run.centre(button))
+            time.sleep(0.2)
+            frame, state = settled(run.dump, lambda: run.states())
+            presses += 1
+            did = [line for line in run.lines() if LAUNCH_CLICK.search(line) or LAUNCH_NOTHING.search(line)]
+            if frame.bgra() != rest or state["held"] != -1 or did or run.child_starts() or run.dialogs():
+                print("MISMATCH launcher: button %d, greyed: a press did something - held %s, %s, %d started, %d boxes" % (
+                    button, state["held"], did[-1][-90:] if did else "nothing of a click logged", len(run.child_starts()),
+                    len(run.dialogs())))
                 bad += 1
     # 4. the drag rule, through the real window
     sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
@@ -5190,8 +5224,8 @@ def case_launch_flow(_):
     if wrong > 8:
         print("  ... %d wrong in all" % wrong)
     bad += wrong
-    print("launch_flow: %d starts, %d message boxes, %d drags, %d display changes, %d mismatch(es)" % (
-        starts, boxes, len(where), len(where), bad))
+    print("launch_flow: %d starts, %d presses on greyed buttons, %d drags, %d display changes, %d mismatch(es)" % (
+        starts, presses, len(where), len(where), bad))
     return bad
 
 
@@ -5218,13 +5252,13 @@ def case_launch_shots(_):
     """The launcher as the system shows it.
 
     1. Its face with nothing held and with each of the ten buttons held (pressed on it, let go off it: no
-       accessory is started), magnified - and the window itself as PrintWindow gives it.
+       accessory is started), magnified - and the window itself as PrintWindow gives it.  The three greyed
+       buttons are pressed too: nothing changes.
     2. At 150 % and 200 %.
     3. In each language: the three menus - EXIT on the face, the clocks' four sizes, large and small - as
        text panels (a popup cannot open on a private desktop), each compared with what the vectors and the
        strings say; and the ten tooltips' texts, compared the same way.
-    4. The box that says a kind is not in the archive, three languages x three kinds, as the system
-       renders it (PrintWindow).
+    4. The three buttons whose kinds are not in the archive, greyed out, next to a live one.
     5. A tooltip of the system's own, asked for by moving the mouse over a button by message: whether one
        shows on a private desktop is said in the output either way.
     Returns the number of mismatches (0 = pass)."""
@@ -5233,6 +5267,12 @@ def case_launch_shots(_):
     folder.mkdir(parents=True, exist_ok=True)
     bad = 0
     texts = {lang: strings(lang) for lang in ("ja", "zh", "en")}
+    names = texts["ja"]
+
+    def around(frame, button, factor=4):
+        bx, by, _bw, _bh, _id = v["buttons"][button]
+        return zoom(frame, bx - 18, by - 18, 60, 60, factor)
+
     # 1. the face, button by button
     items = []
     with LaunchRun() as run:
@@ -5240,19 +5280,26 @@ def case_launch_shots(_):
         shown = capture_printwindow(run.hwnd, 0x00E8E8E8)
         items.append(("the window as PrintWindow gives it, x3", zoom(shown, 0, 0, shown.w, shown.h, 3)))
         for button in range(10):
-            bx, by, _bw, _bh, _id = v["buttons"][button]
             run.post(WM_LBUTTONDOWN, *run.centre(button), wparam=1)
-            frame, _state = run.settle(button)
+            if launcher_greyed(button):
+                time.sleep(0.3)                              # nothing is to come: the frame is the one at rest
+                frame, _state = settled(run.dump, lambda: run.states())
+                caption = "button %d, greyed out, pressed: %s" % (button, names["accessory." + LAUNCH_LABELS[button]])
+            else:
+                frame, _state = run.settle(button)
+                caption = "button %d held: %s" % (button, names["accessory." + LAUNCH_LABELS[button]])
             run.post(WM_MOUSEMOVE, 12, 29)                   # off the button: let go there is no click
             run.post(WM_LBUTTONUP, 12, 29)
-            run.settle(-1)
-            items.append(("button %d held: %s" % (button, texts["ja"]["accessory." + LAUNCH_LABELS[button]]),
-                          zoom(frame, bx - 18, by - 18, 60, 60, 4)))
+            if launcher_greyed(button):
+                time.sleep(0.05)
+            else:
+                run.settle(-1)
+            items.append((caption, around(frame, button)))
         if run.child_starts():
             print("MISMATCH launcher: a button let go off it started %s" % [m.group(0) for m in run.child_starts()])
             bad += 1
     sheet(items, folder / "held.png", columns=4, cell=(500, 270),
-          title="the launcher: its frame, the window as the system gives it, and each button held (60 x 60 around the button, x4)")
+          title="the launcher: its frame, the window as the system gives it, and each button pressed (60 x 60 around the button, x4)")
     # 2. at 150 % and 200 %
     items = []
     for scale, factor in (("1.5", 3), ("2", 2)):
@@ -5288,25 +5335,13 @@ def case_launch_shots(_):
             lines.append("the tooltips (one per button):")
             lines += ["      %2d  %s" % (button, text) for button, _rect, text, _added in tips]
         save_png(folder / ("menu_%s.png" % lang), text_surface(lines, width=640))
-    # 4. the box for the kinds that are not in the archive
-    items = []
-    for lang in ("ja", "zh", "en"):
-        with LaunchRun(lang=lang) as run:
-            for button in (7, 8, 9):
-                missing = len(run.wait_log(LAUNCH_MISSING, 0))
-                run.post(WM_LBUTTONDOWN, *run.centre(button), wparam=1)
-                run.settle(button)
-                run.post(WM_LBUTTONUP, *run.centre(button))
-                run.wait_log(LAUNCH_MISSING, missing + 1)
-                dlg = run.dialog()
-                time.sleep(0.4)                               # let it paint
-                items.append(("%s, button %d (%s)" % (lang, button, texts[lang]["accessory." + LAUNCH_LABELS[button]]),
-                              capture_printwindow(dlg, 0x00E8E8E8)))
-                if not run.answer(dlg):
-                    print("MISMATCH launcher (%s), button %d: the box did not go" % (lang, button))
-                    bad += 1
-    sheet(items, folder / "missing.png", columns=3, cell=(560, 210),
-          title="a kind that is not in the archive: its box, three languages x three kinds (as the system renders it)")
+    # 4. the three kinds that are not in the archive: greyed out, next to a live button for comparison
+    with LaunchRun() as run:
+        items = [("button 6, live: " + names["accessory.photostand"], around(run.frame, 6, 5))]
+        items += [("button %d, greyed out: %s" % (button, names["accessory." + LAUNCH_LABELS[button]]), around(run.frame, button, 5))
+                  for button in LAUNCH_GREYED]
+    sheet(items, folder / "greyed.png", columns=4, cell=(340, 340),
+          title="the kinds that are not in the archive (wallpaper, the two puzzles): their buttons greyed out (60 x 60 around each, x5)")
     # 5. a tooltip of the system's own
     with LaunchRun() as run:
         run.post(WM_MOUSEMOVE, *run.centre(0))
@@ -5319,7 +5354,7 @@ def case_launch_shots(_):
             print("NOTE launch_shots: no tooltip showed on the private desktop (the cursor itself cannot be moved "
                   "there): the tooltips are verified by their texts in the log only")
     print("wrote launcher/held.png, launcher/scales.png, launcher/menu_ja.png, launcher/menu_zh.png, launcher/menu_en.png, "
-          "launcher/missing.png")
+          "launcher/greyed.png")
     return bad
 
 

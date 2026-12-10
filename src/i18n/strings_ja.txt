@@ -112,5 +112,4 @@ mail.import_pick = 2003 年版の mailsave.dat を選んでください
 mail.import_files = mailsave.dat
 mail.import_failed = それは 2003 年版のメールチェッカーの mailsave.dat ではありませんでした。
 mail.import_done = 2003 年版のメールチェッカーの設定を取り込みました。古い mailsave.dat は削除してかまいません。
-launch.missing = 「%s」はこのパッケージには含まれていません。2003 年のオリジナル CD にのみ入っていました。
 launch.failed = 「%s」を起動できませんでした。(エラー %lu)

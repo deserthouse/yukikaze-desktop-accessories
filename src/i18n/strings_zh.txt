@@ -112,5 +112,4 @@ mail.import_pick = 请选择 2003 版的 mailsave.dat
 mail.import_files = mailsave.dat
 mail.import_failed = 这不是 2003 版邮件检查器的 mailsave.dat。
 mail.import_done = 已导入 2003 版邮件检查器的设置，旧的 mailsave.dat 可以删除了。
-launch.missing = 这个包里没有「%s」——它只在 2003 年的原版 CD 上。
 launch.failed = 无法启动「%s」。(错误 %lu)

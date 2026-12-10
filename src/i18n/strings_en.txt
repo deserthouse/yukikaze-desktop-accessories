@@ -112,5 +112,4 @@ mail.import_pick = Pick the mailsave.dat of the 2003 version
 mail.import_files = mailsave.dat
 mail.import_failed = That was not a mailsave.dat of the 2003 mail checker.
 mail.import_done = The settings of the 2003 mail checker were imported. The old mailsave.dat can be deleted now.
-launch.missing = "%s" is not in this package: it was only on the original CD of 2003.
 launch.failed = "%s" could not be started. (error %lu)

@@ -1,6 +1,8 @@
-// Compares the launcher's layout, looks, hit test, menus and launch mapping (launcher_model) with the
-// vectors recorded from the original LAUNCHER.EXE.  The O lines of the vectors (where the original opens)
-// are the screenshot harness's to use against the real window; they are counted, not checked, here.
+// Compares the launcher's layout, looks, hit test, menus, launch mapping and drag rule (launcher_model)
+// with the vectors recorded from the original LAUNCHER.EXE, and checks what the vectors cannot say - the
+// greying of the three buttons whose kinds are not in the archive.  The O lines of the vectors (where the
+// original opens) are the screenshot harness's to use against the real window; they are counted, not
+// checked, here.
 // Exit code = number of mismatches (and malformed lines).
 //     launcher_golden_runner.exe tests/golden/launcher_frames.txt
 #include "../src/accessories/launcher_model.h"
@@ -306,6 +308,36 @@ void check_drag(char** t, int n) {
     drags++;
 }
 
+// What the vectors cannot say - the remake's own terms for the buttons whose kind is not in the archive:
+// greyed they are, the rest are not, and a greyed pixel is what the model promises (worked out by hand).
+void check_greying() {
+    for (int button = 0; button < launcher::kButtons; button++) {
+        if (launcher::Greyed(button) != (button >= 7)) {
+            char detail[48];
+            sprintf(detail, "button %d is %sgreyed", button, launcher::Greyed(button) ? "" : "not ");
+            miss("greying", detail);
+            continue;
+        }
+        good();
+    }
+    // (colour 0xRRGGBB, value): black and white of the face 192 at 45 %; orange 255,102,51 is luminance 142
+    // -> 169; the face itself stays; dark red 185,0,0 is luminance 55 -> 130; pure red is 76 -> 140 and pure
+    // blue 27 -> 118, which a swapped channel order would not give
+    const int cases[][2] = { { 0x000000, 106 }, { 0xFFFFFF, 220 }, { 0xFF6633, 169 }, { 0xC0C0C0, 192 }, { 0xB90000, 130 },
+                             { 0xFF0000, 140 }, { 0x0000FF, 118 } };
+    for (int k = 0; k < 7; k++) {
+        const unsigned got = launcher::GreyedPixel(static_cast<unsigned>(cases[k][0]));
+        const int want = cases[k][1];
+        if (got != static_cast<unsigned>(want | (want << 8) | (want << 16))) {
+            char detail[96];
+            sprintf(detail, "colour %06X: got %06X, want %d on every channel", cases[k][0], got, want);
+            miss("greyed pixel", detail);
+            continue;
+        }
+        good();
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -356,6 +388,7 @@ int main(int argc, char** argv) {
             miss("menu", detail);
         }
     }
+    check_greying();
     printf("launcher golden vectors: %d layout, %d buttons, %d default variants, %d paint, %d faces, %d hit tests, %d radio entries, "
            "%d menu commands, %d launches, %d drags, %d opening places (the harness's), %d checks, "
            "%d mismatch(es)\n", layouts, buttons, defaults, paints, faces, hits, radios, commands, launches, drags, places, checked, bad);

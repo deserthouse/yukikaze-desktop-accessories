@@ -68,6 +68,13 @@ bool OriginalProgram(int button, int type, std::string* file, std::string* folde
 bool Accessory(int button, int type, std::wstring* name);
 // Whether that kind is in the archive the remake was made of (the wallpaper and the two puzzles were not).
 bool InArchive(int button);
+// Shown greyed out, and taking no presses: the buttons whose kind is not in the archive.
+bool Greyed(int button);
+
+// A greyed tile keeps its bevel and has the interior of its shown tile in grey: each pixel's luminance, kept
+// kGreyedContrast per cent of its distance from the button's face colour.
+enum { kButtonFace = 0x00C0C0C0, kGreyedContrast = 45, kBevel = 2 };
+unsigned GreyedPixel(unsigned colour);        // 0x00RRGGBB -> 0x00VVVVVV (the surfaces' order)
 
 // A rectangle by its edges, as RECT has them
 struct Edges {
