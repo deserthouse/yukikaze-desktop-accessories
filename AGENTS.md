@@ -33,9 +33,10 @@ Windows 原生重制（方案 B，2026-12-09 用户拍板）：`Yukikaze.exe` �
 4. **工具链用 8.3 短路径**：`C:\PROGRA~2\CodeBlocks\MinGW\bin`（windres 从自身未加引号的路径起预处理器，
    路径带空格即坏）；编译/链接前把该 bin 目录放进子进程 PATH。
 5. 依赖只装在项目 `.venv`，新增即登记 `requirements.txt`；不引入第三方二进制。
-6. 远端只限用户 2026-12-10 授权的两个仓库：软件 `deserthouse/yukikaze-desktop-accessories` 与素材
-   `deserthouse/yukikaze-desktop-accessories-assets`（公开，`main`）；release 只发在软件仓。强推、改写已推送的
-   历史、动仓库设置之外的远端操作，仍须用户确认。提交只做原子提交。物理删除前列清单经用户确认（临时脚本进
+6. 远端只限用户 2026-12-10 授权的两个仓库：软件 `deserthouse/yukikaze-desktop-accessories`（`origin`）与素材
+   `deserthouse/yukikaze-desktop-accessories-assets`（公开，`main`）；release 只发在软件仓。普通的 push 在授权之内；
+   **强推、改写已推送的历史、改仓库设置、删 release 或资产**，仍须用户确认——历史在首次推送之前已经重写过一次，
+   之后的提交号是定下的，文档可以引用。提交只做原子提交。物理删除前列清单经用户确认（临时脚本进
    `tests/_scratch/`，已被忽略）。
 7. 视觉验收必须真读图（本会话具备原生视觉时由执行者直接读，否则标"未验证"）；截图来源与状态要写清。
 

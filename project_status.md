@@ -310,6 +310,13 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
 | 素材 | `assets/`（203 个文件）+ `assets.sha256`、`disasm/`（19 份清单）、`reports/`（4 份文本报告）、`art_preview/`（8 张总览图）、`tools/`（17 个分析脚本 + `where.py` / `regenerate.py`）；本机目录 `Projects\yukikaze-desktop-accessories-assets` | `deserthouse/yukikaze-desktop-accessories-assets` |
 
 - 两个仓库的 README 互相链接；release 只在软件仓发。
+- **已发布**（2026-12-10）：软件仓 <https://github.com/deserthouse/yukikaze-desktop-accessories>（`main` 50 个提交）与
+  素材仓 <https://github.com/deserthouse/yukikaze-desktop-accessories-assets>（提交 `c068ec3`），都是公开仓、默认分支
+  `main`、GitHub 识别为 MIT；推送后逐个文件核过，远端每个 blob 的哈希与本地提交一致（软件 155 个、素材 260 个）。
+  release [`v2.0.0`](https://github.com/deserthouse/yukikaze-desktop-accessories/releases/tag/v2.0.0) 的 tag 指向提交
+  `11cf8ad`，资产 `Yukikaze-Desktop-Accessories-v2.0.0.zip`：4,289,803 字节，SHA-256 `00c3537a…`——GitHub 记的资产摘要、
+  发布后下载回来重算的，都是这个值；里面的 `Yukikaze.exe` 就是回归用的那个（`02c934c7…`）。素材仓没有 release。
+  tag 之后的提交（本条这种文档更新）不动 tag。
 - **构建取件**：有原件（`extracted/YUKIKAZE`）就从原件导出；没有就从同级的素材仓目录（或 `YUKIKAZE_ASSETS` /
   `tools/build.py --assets` 指定的）取，逐文件对 `assets.sha256` 校验，校验不过不动构建目录。两条路构建出的 exe
   逐字节相同（`assets.source` 测试 + 实测同一个 SHA-256）。
@@ -610,7 +617,11 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
   `_readme_mail_slots.png`（给 README 的合成图挑帧）、`_msg_*.txt`（各次提交说明的草稿）、`_console_after_assets.log` /
   `_console_after_split.log` / `_gate_launch_*.log` / `_mascot_rerecord2.log` / `_regress6.log`、`_gh_fetch.py` 与
   `_gh_recon/` 里新取的两份 CHANGELOG（参照格式）、`_crlf_check.py`（一个空文件：失手留下的）、从 `tools/` 挪进来的
-  `_tools_art_preview/`（8 张总览图的旧副本）与 `_vision_probe.png` / `_vision_probe_answer.txt`。
+  `_tools_art_preview/`（8 张总览图的旧副本）与 `_vision_probe.png` / `_vision_probe_answer.txt`；发布一节留下
+  `_backup/`（重写历史之前的完整历史 `yukikaze-before-rewrite.bundle` 与 `_before.txt`——**确认远端与本地都完好之前
+  不要删**）、`_clone_check/`（两个仓库的干净克隆，软件克隆里还有一次构建的 `build/`，共约 40 MB）、`_dl_release/`
+  （发布后下载回来的 zip）、`_logo_check.py` / `_package_readme.txt` / `_release_notes.md` / `_release_view.txt` /
+  `_gh_tree_check.py` / `_gh_release_body.py` / `_paths_ever.txt` / `_paths_now.txt` / `_split_paths.txt`。
 - `build/_mascot_script/settings/`：更早一轮吉祥物脚本测试留下的会话目录（13:44），同属待确认清理。
 - `tests/out/shots/`：`calendar/` 下约 398 个早期会话目录（截图台现已自行清理新会话）、`digital/` 118 项、
   `analog/` 29 项、`calculator/` 下 4 个调试保留的会话目录，`debug_*.png` 调试读图 51 张（已忽略）。各用例的
@@ -627,7 +638,7 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
   `_photo_gate.log` / `_mail_proto_mutants.log` / `_p3_build.log` 几份对照与回归日志，`_dotnet_tree.json`（.NET 源码
   树清单，18 MB）、`_echo_keys.log` / `_echo_sent*.bin` / `_server.der`（解告警记录时的密钥日志与抓包）；
   `build/tests/mail_server/` 是假服务器的证书（测试自己的 CA 与服务器证书，`ca.key` / `server.key` 是私钥，
-  只用于 127.0.0.1）。
+  只用于 127.0.0.1）。`build/dist/` 是 release 的 zip（`…-v2.0.0.zip` 是发布的那一个；`…-v2.0.zip` 是改名前多打的一个）。
 
 ## 待办（按序）
 
