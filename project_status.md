@@ -1,12 +1,13 @@
 # YUKIKAZE 桌面配件重制 — 当前状态
 
-唯一状态入口；原地更新，历史看 git。最近更新：2026-12-10。
+唯一状态入口；原地更新，历史看 git。最近更新：2026-12-12。
 
 ## 一句话
 
 《戦闘妖精雪風デスクトップアクセサリー》(2003) 的方案 B 原生重制：框架、构建、测试台与全部七类配件
 （指针时钟 ×4、数字时钟 ×4、日历 ×2 含备忘便笺、计算器 ×2、相架 ×2、吉祥物、邮件检查器、启动器）已实现并通过
-自测（真实桌面抽检未做）。2026-12-10 起按双仓发布：软件仓 + 素材仓，重制代码 MIT，v2.0.0 的 release 在软件仓。
+自测。2026-12-10 起按双仓发布：软件仓 + 素材仓，重制代码 MIT，v2.0.0 的 release 在软件仓。
+**2026-12-12 用户试用后的结论是"经测试目前功能基本正常"**（总体结论，在哪里试的、试了哪些没有记录，见"测试与验证边界"）。
 
 ## 已拍板的决定
 
@@ -67,16 +68,17 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
 
 | 配件 | 原版文件 | 实现 | 控制台/数据验证 | 私有桌面截图 | 真实桌面 |
 |---|---|---|---|---|---|
-| 指针时钟 ×4 | CLOCK/ANALOG0–3.EXE | ✅ | ✅ 完整角度域 3360 条 0 不符 | ✅ 3 缩放 / 12 时刻 / 对话框与菜单三语 | ⏸ 未做 |
-| 数字时钟 ×4 | CLOCK/DIGITAL0–3.EXE | ✅ | ✅ 翻页状态机 4×2819 帧 0 不符；92 帧与原版逐像素一致 | ✅ 3 缩放 / 8 时刻 / 4 种翻页过渡 / 对话框与菜单三语 | ⏸ 未做 |
-| 日历 ×2（含备忘便笺） | CALENDAR/CALENDAR1–2.EXE | ✅ | ✅ `golden.calendar`：132 个原版月份网格、1200 个法定月份、8 次按钮导航、16 绘制计划、20 选中日计划、4 便笺计划、7270 次点击运行、486 个官方节假日，0 不符；`memo.store`；`calendar_exact` 74 帧 0 像素差；`memo_exact` 40 帧 0 像素差 | ✅ 12 个钉死日期 × 2 变体 / 3 缩放 / 菜单三语 / 三语美术（1:1、×3、1.5 倍）/ 便笺三语流程与导入 | ⏸ 仅差一步：导入时的真实文件对话框点"打开" |
-| 计算器 ×2 | CALCULATOR/CALCULATOR1–2.EXE | ✅ | ✅ `golden.calculator`：2 布局、48 键、98 键盘键、148 绘制计划、11632 个按键序列、5628 个数值格式，17508 项 0 不符（阳性对照 8/8）；`calc_exact` 573 帧 0 像素差，其中 560 个按键步与原版自己的处理一致 | ✅ 3 缩放 / 按住的键 / 启动画面 / 三语同一帧 / 菜单三语 | ⏸ 未做 |
-| 相架 ×2 | PHOTOSTAND/PHOTOSTAND1–2.EXE | ✅ | ✅ `golden.photostand`：2 布局、6 牌矩形、12 副面貌、6 个无图绘制计划、78 个带图计划、24 个命中测试，206 项 0 不符（阳性对照 7/7）；`gdi.oob` 实测 GDI 越界行为；`image.formats`：10 张自制测试图 + 6 张 GDI+ 写的图，138 项 0 失败（BMP / PNG / JPEG、缩到 1/2 与 1/4、8 种 EXIF 朝向、透明 PNG、BMP 的 alpha 被忽略、非图片被拒、拒绝放大；与 GDI+ 自己解码的结果对照；阳性对照 3 个变异各被报出）；`photo_exact` 112 帧 0 像素差（阳性对照 4 个变异全被报出） | ✅ 3 缩放 / 按住的 EXIT 牌（三种边框各放大 6 倍）/ 空架 / 缩进开口的大图 / EXIF 转向 / 透明 PNG / 三语同一帧 / 菜单三语 | ⏸ 未做；另差一步：选图的真实文件对话框点"打开" |
-| 吉祥物 | MASCOT/MASCOT.EXE | ✅ | ✅ `golden.mascot`：24 个扇区、48 个帧号、12 条录制飞行 18760 个 tick（全部状态连同 rand 的种子逐值相等）、10257 次距离判定、8758 次转向判定、7120 步直接调用，44974 项 0 不符（变异对照 87 个：78 个被抓出，9 个证明不可观测）；`mascot_exact` 48 帧逐像素 0 差、命中区域与原版裁出的窗口区域逐点相同（仅少 48 个噪点像素）、12 条飞行经真实窗口逐 tick 一致（1 倍与 1.5 倍），0 不符 | ✅ 48 帧总览 ×2 / 1.5 与 2 倍 / 实时飞行 / 5 条航迹 / 三语菜单（两种设置各一） | ⏸ 未做 |
-| 邮件检查器 | MAILCHECK/MAILCHECK.EXE | ✅ | ✅ `golden.mailcheck`：34 个帧号、9472 步、27 条飞行 4087 个 tick、25 次决定、91 次微调、64 次间隔编辑、76 个对话框位置、21 存 12 读的 mailsave 块，14030 项 0 不符（变异 103/103 被杀）；`mail.protocols`：2285 条事本 11425 项 0 不符（变异 64/65，余 1 等价；另 12 万条重度损坏会话 0 不符）；`mail.wire`：79 项 0 失败；`mail.public`：3 台公开服务器 TLS 1.3 问候读到；`mail_exact`：34 帧逐像素 0 差、点击命中区域与原版裁出的窗口区域逐点相同，27 条录制飞行经真实窗口逐 tick 一致（1 倍与 1.5 倍，4215 条记录 0 不符）；`mail_flow`：实时飞行与本机屏幕的录制逐 tick 一致（177 步）、对话框端到端、导入，0 不符（变异对照 6 个全被报出） | ✅ 34 帧总览 ×2 / 1.5 与 2 倍 / 实时飞行 / 4 条航迹 / 三语菜单（两种机体各一）/ 三语设置对话框 | ⏸ 未做；另差三步：托盘菜单弹出与对话框到前台、导入时真实文件对话框点"打开"、声音 |
-| 启动器 | LAUNCHER.EXE | ✅ | ✅ `golden.launcher`：10 个按钮矩形、10 个默认选型、80 张面貌、15 个命中测试、35 个单选标记、50 条菜单命令、70 条启动映射、1886 条拖动（5 种屏幕）、10 个按钮的置灰与否、7 个灰度手算用例，2423 项 0 不符（变异 22 个全被抓出）；`launch_exact`：44 帧逐像素 0 差（十个按钮各所示、前七个各按住、灰按钮按不下）、9120 次命中测试、45 个菜单项经真实窗口、9 个开窗位置，0 不符；`launch_flow`：8 次启动子配件、3 次点置灰按钮（面貌不变、不弹框、不起进程）、400 条拖动与 400 次显示变更经真实窗口，0 不符（窗口层变异 10 个全被报出） | ✅ 脸 / 前七个按钮按住 / PrintWindow 取到的窗口 / 1.5 与 2 倍 / 三语菜单与提示文字面板 / 置灰的三个按钮（×5，旁边是正常的 6 号按钮） | ⏸ 未做；另差：真实提示框弹出、托盘图标与菜单、鼠标拖动、启动音 |
+| 指针时钟 ×4 | CLOCK/ANALOG0–3.EXE | ✅ | ✅ 完整角度域 3360 条 0 不符 | ✅ 3 缩放 / 12 时刻 / 对话框与菜单三语 | ✅ 用户试用¹ |
+| 数字时钟 ×4 | CLOCK/DIGITAL0–3.EXE | ✅ | ✅ 翻页状态机 4×2819 帧 0 不符；92 帧与原版逐像素一致 | ✅ 3 缩放 / 8 时刻 / 4 种翻页过渡 / 对话框与菜单三语 | ✅ 用户试用¹ |
+| 日历 ×2（含备忘便笺） | CALENDAR/CALENDAR1–2.EXE | ✅ | ✅ `golden.calendar`：132 个原版月份网格、1200 个法定月份、8 次按钮导航、16 绘制计划、20 选中日计划、4 便笺计划、7270 次点击运行、486 个官方节假日，0 不符；`memo.store`；`calendar_exact` 74 帧 0 像素差；`memo_exact` 40 帧 0 像素差 | ✅ 12 个钉死日期 × 2 变体 / 3 缩放 / 菜单三语 / 三语美术（1:1、×3、1.5 倍）/ 便笺三语流程与导入 | ✅ 用户试用¹；导入时点"打开"这一步是否试过：没有记录 |
+| 计算器 ×2 | CALCULATOR/CALCULATOR1–2.EXE | ✅ | ✅ `golden.calculator`：2 布局、48 键、98 键盘键、148 绘制计划、11632 个按键序列、5628 个数值格式，17508 项 0 不符（阳性对照 8/8）；`calc_exact` 573 帧 0 像素差，其中 560 个按键步与原版自己的处理一致 | ✅ 3 缩放 / 按住的键 / 启动画面 / 三语同一帧 / 菜单三语 | ✅ 用户试用¹ |
+| 相架 ×2 | PHOTOSTAND/PHOTOSTAND1–2.EXE | ✅ | ✅ `golden.photostand`：2 布局、6 牌矩形、12 副面貌、6 个无图绘制计划、78 个带图计划、24 个命中测试，206 项 0 不符（阳性对照 7/7）；`gdi.oob` 实测 GDI 越界行为；`image.formats`：10 张自制测试图 + 6 张 GDI+ 写的图，138 项 0 失败（BMP / PNG / JPEG、缩到 1/2 与 1/4、8 种 EXIF 朝向、透明 PNG、BMP 的 alpha 被忽略、非图片被拒、拒绝放大；与 GDI+ 自己解码的结果对照；阳性对照 3 个变异各被报出）；`photo_exact` 112 帧 0 像素差（阳性对照 4 个变异全被报出） | ✅ 3 缩放 / 按住的 EXIT 牌（三种边框各放大 6 倍）/ 空架 / 缩进开口的大图 / EXIF 转向 / 透明 PNG / 三语同一帧 / 菜单三语 | ✅ 用户试用¹；选图时点"打开"这一步是否试过：没有记录 |
+| 吉祥物 | MASCOT/MASCOT.EXE | ✅ | ✅ `golden.mascot`：24 个扇区、48 个帧号、12 条录制飞行 18760 个 tick（全部状态连同 rand 的种子逐值相等）、10257 次距离判定、8758 次转向判定、7120 步直接调用，44974 项 0 不符（变异对照 87 个：78 个被抓出，9 个证明不可观测）；`mascot_exact` 48 帧逐像素 0 差、命中区域与原版裁出的窗口区域逐点相同（仅少 48 个噪点像素）、12 条飞行经真实窗口逐 tick 一致（1 倍与 1.5 倍），0 不符 | ✅ 48 帧总览 ×2 / 1.5 与 2 倍 / 实时飞行 / 5 条航迹 / 三语菜单（两种设置各一） | ✅ 用户试用¹ |
+| 邮件检查器 | MAILCHECK/MAILCHECK.EXE | ✅ | ✅ `golden.mailcheck`：34 个帧号、9472 步、27 条飞行 4087 个 tick、25 次决定、91 次微调、64 次间隔编辑、76 个对话框位置、21 存 12 读的 mailsave 块，14030 项 0 不符（变异 103/103 被杀）；`mail.protocols`：2285 条事本 11425 项 0 不符（变异 64/65，余 1 等价；另 12 万条重度损坏会话 0 不符）；`mail.wire`：79 项 0 失败；`mail.public`：3 台公开服务器 TLS 1.3 问候读到；`mail_exact`：34 帧逐像素 0 差、点击命中区域与原版裁出的窗口区域逐点相同，27 条录制飞行经真实窗口逐 tick 一致（1 倍与 1.5 倍，4215 条记录 0 不符）；`mail_flow`：实时飞行与本机屏幕的录制逐 tick 一致（177 步）、对话框端到端、导入，0 不符（变异对照 6 个全被报出） | ✅ 34 帧总览 ×2 / 1.5 与 2 倍 / 实时飞行 / 4 条航迹 / 三语菜单（两种机体各一）/ 三语设置对话框 | ✅ 用户试用¹；托盘菜单与对话框到前台、导入时点"打开"、声音是否试过：没有记录 |
+| 启动器 | LAUNCHER.EXE | ✅ | ✅ `golden.launcher`：10 个按钮矩形、10 个默认选型、80 张面貌、15 个命中测试、35 个单选标记、50 条菜单命令、70 条启动映射、1886 条拖动（5 种屏幕）、10 个按钮的置灰与否、7 个灰度手算用例，2423 项 0 不符（变异 22 个全被抓出）；`launch_exact`：44 帧逐像素 0 差（十个按钮各所示、前七个各按住、灰按钮按不下）、9120 次命中测试、45 个菜单项经真实窗口、9 个开窗位置，0 不符；`launch_flow`：8 次启动子配件、3 次点置灰按钮（面貌不变、不弹框、不起进程）、400 条拖动与 400 次显示变更经真实窗口，0 不符（窗口层变异 10 个全被报出） | ✅ 脸 / 前七个按钮按住 / PrintWindow 取到的窗口 / 1.5 与 2 倍 / 三语菜单与提示文字面板 / 置灰的三个按钮（×5，旁边是正常的 6 号按钮） | ✅ 用户试用¹；提示框、托盘图标与菜单、鼠标拖动、启动音是否试过：没有记录 |
 
-图例：✅ 完成并验证 ⏳ 未开始 ⏸ 待办。
+图例：✅ 完成并验证 ⏳ 未开始 ⏸ 待办。¹ 用户 2026-12-12 试用后的原话是"经测试目前功能基本正常"——这是验收方的总体
+结论，在哪里试的、试了哪些配件与步骤都没有记录，所以上表"没有记录"的那几步仍算没有逐项确认。
 
 数字时钟要点（`src/accessories/digital_plan.cpp`，与原版逐帧对拍）：每位数字是图集里的一格
 （列 = 数字，行 = 动画帧）；原版锁存"正在显示的时刻"，时钟走后每组（时/分/秒）重绘 4 次才换上新值，
@@ -339,6 +341,8 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
 
 ## 测试与验证边界
 
+- **用户试用（2026-12-12）**：用户试用了程序，结论是"经测试目前功能基本正常"。这是验收方的总体结论，没有逐项
+  记录：在哪里试的、下面"没有逐项确认的"清单里哪些试过、哪些没试，都没有信息。此后没有改过代码，也没有重跑回归。
 - **2026-12-10 15:52 的全量回归**（同一个构建：`Yukikaze.exe` 39 个源文件，SHA-256 `02c934c7…`；跑的时候工作区是拆仓
   那一笔提交加上 README 一批的未提交改动——只动了文档、截图台的 `readme_shots` 与打包脚本，exe 不受影响）：控制台 17 项
   0 失败 0 跳过；截图台 31 个用例全部 OK——数字时钟 92 帧、月历 74 帧、便笺 40 帧、计算器 573 帧、相架 112 帧、吉祥物
@@ -418,9 +422,9 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
   替换式写入，`Pad.files()` 同样改用 `read_shared`；`CALC_LINE` 里 `held=(\d)` 一直只截了键号的第一位（键号是三位数，
   此前只判过 0 所以没露馅），加了 `press=` 之后才暴露，两处都改成 `(\d+)`。
 - **截图**：私有桌面启动程序，取程序 `--dump` 的合成帧（含 alpha）与 PrintWindow 抓的对话框；菜单在
-  私有桌面无法弹出，改由 `--show menu` 导出条目。**这不等于 DWM 最终呈现**，交付前必须做一次真实桌面
-  抽检（尚未做）。
-- **未验证**：真实桌面外观、拖动/托盘/置顶/响铃等交互、导入对话框里点"打开"的那一步（私有桌面上
+  私有桌面无法弹出，改由 `--show menu` 导出条目。**这不等于 DWM 最终呈现**；这一层只有用户的试用（2026-12-12，
+  总体结论）作数。
+- **没有逐项确认的**（用户的试用没有说试过其中哪些）：真实桌面外观、拖动/托盘/置顶/响铃等交互、导入对话框里点"打开"的那一步（私有桌面上
   资源管理器式对话框不响应投递的消息）、相架选图对话框里点"打开"的那一步（同理，已用 `--show picture=<路径>`
   走通选完之后的流程）、邮件检查器导入时点"打开"的那一步（同理，已用 `--show legacy=<文件>` 走通选完之后的
   流程）、邮件检查器的托盘图标、菜单、气泡、两段声音与"接続テスト"的成功路径（见"邮件检查器要点"）、
@@ -583,70 +587,57 @@ Yukikaze.exe  (src/main.cpp)  --accessory <name>  一进程一配件，单实例
     （`sys.stdout.reconfigure(newline='')`），清单与报告在 `.gitattributes` 里标 `-text`。"两次运行输出相同"不等于
     "克隆之后再生成还相同"——要在提交之后的干净树上再跑一遍。
 
-## 遗留物（需用户确认后清理）
+## 遗留物（一个都没删，等用户定）
 
-- 通知区"幽灵"空图标：调试早期多次让程序落到真实桌面并被结束，约 7 个，鼠标划过即消失。
-- `tests/_scratch/`：一次性调试脚本、探针与中间产物（已忽略，从未入库），其中 `_dl/` 下有下载的参考件
-  （`syukujitsu.csv`、`wic/wincodec.h` 与 `wincodec_proxy.h`，只读过、没执行过任何东西）；吉祥物一节留下
-  `_mascot_*` 35 项、`_mut/`（模型变异体的源码副本 16 项）；下午排查截图台又留了 `_memo_zh_diag.py`、
-  `_memo_flow_repeat.py`、`_photo_settled_diag.py`、`_dump_race.py`、`_calc_held_diag.py`、`_calc_redump.py`、
-  `_calc_press_ids.py`、`_procs.ps1`、`_stop_race.ps1`、`_stop_mine.ps1`；邮件检查器一节留下协议对拍的
-  `_mail_proto_mutants.py` / `_mail_proto_fuzz.py`，传输排查的 `_tls_probe.cpp` / `_tls_probe2.cpp` / `_tls_probe3.cpp`
-  （原始 SChannel 探针）与 `_probe2_*` / `_probe3_*.inc`、`_sslprobe/`（.NET SslStream 的小程序，x64 与 x86 各一份）、
-  `_echo_decrypt.py` + `_gcm.py`（手写 AES-GCM，解服务器回的告警记录）、`_curl_run.py`、`_probe_run.py`、
-  `_mail_wire_run.py`、`_mail_server_check.py`、`_build_one.py`、`_chain_probe.cpp`、`_sspi_symbols.py`、
-  `_sspi_codes.py`、`_doc_text.py`、`_bcrypt_try.py`、`_pylist.ps1`、`_dotnet_env.ps1`；`_dl/` 下新增 `sspi/`、
-  `winsdk/`、`dotnet/`（.NET 8 的 SslStream 源码）、`curl_schannel.c`、`curl_9451*.json`、`curl_9756.json`、
-  `sch_credentials.html`——也都是只读参考件，没编译、没执行；窗口一节留下 `_mail_try.py`、`_mail_specks.py`、
-  `_mail_script_diff.py`、`_mail_flown_diff.py`、`_mail_gate_check.py`（缩减版门禁，给变异对照用）、`_mail_live_try.py`、
-  `_mail_live_diff.py`、`_count_server_try.py`、`_mail_dialog_try.py`、`_mail_password_try.py`、`_mail_modal_try.py`、
-  `_case_trace.py`（带栈回溯跑一个截图台用例）与 `_mail_exact_run.log` / `_mail_flow_run.log` / `_mail_shots_run.log`；
-  启动器一节留下 `_launcher_try.py` / `_launcher_try.log` / `_launcher_events.py` / `_launch_frame.py` / `_launch_puzzles.py`
-  （录制与窗口的第一轮探针）、`_launch_mutants.py` / `_launch_mutants.log` / `_launch_mutants2.log`（模型变异对照，第二份是
-  置灰之后的）、`_launch_window_mutants.py` / `_launch_window_mutants.log` / `_launch_window_mutants2.log` /
-  `_launch_window_mutants3.log`（窗口变异对照，三段）、`_launch_drag_probe.py`（`WM_MOVING` 跨进程的探针）、
-  `_split_probe.cpp` / `_split_probe.exe`（token 切分探针）、`_menu_words.py`（菜单资源的原始字）、
-  `_launch_tile_probe.py` / `_launch_tile_map.py`（图块的立体边与内部范围的探针）、`_launcher_frames_before.txt`
-  （重录前的向量副本，只为比对）与 `_launch_exact.log` / `_launch_flow.log` / `_launch_shots.log` / `_launch_gates.log` /
-  `_gate_launch_*.log` / `_regress5.log` 几份日志；发布准备留下 `_verinfo.py`（原版的版本信息）、`_gh_recon.py` /
-  `_gh_recon2.py` / `_gh_readme.py` 与 `_gh_recon/`（GitHub 现有仓库的格式调研：公开 API 的应答、README 文本，只读）、
-  `_forget_leftovers.py` / `_cred_leftover_check.py`（凭据库残留的清理与自查）、`_index_before.txt` / `_vec_before.txt` /
-  `_mascot_rerecord.log`（改导出脚本与录制器之前的指纹和重录日志）；拆仓一节留下 `_split_capture.py` / `_split_compare.py` /
-  `_move_analysis.py` 与 `_split_check/`（搬迁前后的五次采集，约 28 MB：各脚本的输出、重生成的文件，以及各次
-  `out/hdr/` 里从 `DATA1.CAB` 解出来的 11 个安装引擎文件——**解出来的原版二进制，从未执行**）、
-  `_golden_vectors_full.py`（录制器的临时副本）、`_readme_frames.py` 与 `_readme_mascot_slots.png` /
-  `_readme_mail_slots.png`（给 README 的合成图挑帧）、`_msg_*.txt`（各次提交说明的草稿）、`_console_after_assets.log` /
-  `_console_after_split.log` / `_gate_launch_*.log` / `_mascot_rerecord2.log` / `_regress6.log`、`_gh_fetch.py` 与
-  `_gh_recon/` 里新取的两份 CHANGELOG（参照格式）、`_crlf_check.py`（一个空文件：失手留下的）、从 `tools/` 挪进来的
-  `_tools_art_preview/`（8 张总览图的旧副本）与 `_vision_probe.png` / `_vision_probe_answer.txt`；发布一节留下
-  `_backup/`（重写历史之前的完整历史 `yukikaze-before-rewrite.bundle` 与 `_before.txt`——**确认远端与本地都完好之前
-  不要删**）、`_clone_check/`（两个仓库的干净克隆，软件克隆里还有一次构建的 `build/`，共约 89 MB）、`_dl_release/`
-  （发布后下载回来的 zip）、`_logo_check.py` / `_package_readme.txt` / `_release_notes.md` / `_release_view.txt` /
-  `_gh_tree_check.py` / `_gh_release_body.py` / `_paths_ever.txt` / `_paths_now.txt` / `_split_paths.txt`。
-- `build/_mascot_script/settings/`：更早一轮吉祥物脚本测试留下的会话目录（13:44），同属待确认清理。
-- `tests/out/shots/`：`calendar/` 下约 398 个早期会话目录（截图台现已自行清理新会话）、`digital/` 118 项、
-  `analog/` 29 项、`calculator/` 下 4 个调试保留的会话目录，`debug_*.png` 调试读图 51 张（已忽略）。各用例的
-  交付截图也在这里：顶层 113 张（含 `photo1_*` / `photo2_*` 相架截图）、`photo/menu*` 与 `calc/menu*` 的菜单面板、
-  `photo/pictures/` 测试图片、`mascot/`（帧总览、缩放、实时、航迹、三语菜单面板）与 `mascot_smoke/`（调窗口时的
-  早期读图）、`memo_diag/`（6 张备忘流程诊断图）、`mailcheck/`（帧总览、缩放、实时、航迹、三语菜单面板、三语设置
-  对话框）、`launcher/`（`held.png` 脸与前七个按钮按住、`scales.png` 1.5 与 2 倍、`menu_ja/zh/en.png` 三语菜单与提示
-  文字面板、`greyed.png` 置灰的三个按钮 ×5；`missing.png` 是置灰之前的旧图，已过时）、`readme/`（README 预览图的源：
-  `clocks.png` / `desk_ja.png` / `desk_zh.png` / `desk_en.png` / `languages.png` / `logo.png` / `picture.png`，以及头两版
-  留下的 `all_*.png` 与 `clocks_<lang>.png`）；另有 `_launch_try/`（启动器窗口的第一轮读图，4 张，保留）。
-- `build/`：构建输出（已忽略），含 `build/tests/pictures/` 测试图片、几个 `_` 开头的探针 exe（`_mascot_w0.exe`、
-  `_chain_probe.exe`、`_tls_probe.exe`、`_tls_probe2.exe`、`_tls_probe3.exe`）、`_sslprobe/`（.NET 小程序的 x64 / x86
-  构建）、`_yukikaze.dis` 反汇编，以及 `_gate_control.log` / `_mutants.log` / `_regress*.log` / `_dump_race.log` /
-  `_photo_gate.log` / `_mail_proto_mutants.log` / `_p3_build.log` 几份对照与回归日志，`_dotnet_tree.json`（.NET 源码
-  树清单，18 MB）、`_echo_keys.log` / `_echo_sent*.bin` / `_server.der`（解告警记录时的密钥日志与抓包）；
-  `build/tests/mail_server/` 是假服务器的证书（测试自己的 CA 与服务器证书，`ca.key` / `server.key` 是私钥，
-  只用于 127.0.0.1）。`build/dist/` 是 release 的 zip（`…-v2.0.0.zip` 是发布的那一个；`…-v2.0.zip` 是改名前多打的一个）。
+三处共约 576 MB，全在已忽略的目录里、从未入库。2026-12-12 归档时逐项量过，按"能不能重新生成"分成四组；
+当时问过用户删哪几组，没有选，所以原样留着——要删哪几组，说一声即可。
+
+| 组 | 在哪 | 大小 | 删了会缺什么 |
+|---|---|---|---|
+| A 可再生的中间产物 | 见下 | 约 440 MB | 不缺什么，测试与构建会重新生成 |
+| B 一次性脚本、草稿与日志 | `tests/_scratch/` | 约 11 MB | 九项被文档与源码注释引用为证据的，要连文档一起改（见下） |
+| C 改写历史之前的备份 | `tests/_scratch/_backup/` | 4.6 MB | 唯一的一份，不可再生 |
+| D 交付截图 | `tests/out/shots/` | 约 60 MB | 读图验收过的那一份（各用例能重新生成） |
+
+- **A（约 440 MB）**：
+  - `tests/_scratch/_clone_check/`（两个仓库的干净克隆，软件克隆里还有一次构建，89 MB）、`_split_check/`（拆仓前后的
+    五次采集，28 MB；各次 `out/hdr/` 里是从 `DATA1.CAB` 解出来的 11 个安装引擎文件——**原版二进制，从未执行**）、
+    `_dl_release/`（发布后下载回来的 zip，4.1 MB）。
+  - `tests/out/shots/` 里早期的会话目录与调试图：`calendar/` 398 个（81 MB；截图台现在自行清理新会话）、`digital/` 118 项
+    （27 MB）、`analog/` 29 项（15 MB）、`calculator/` 下 4 个调试保留的会话目录、`mascot_smoke/`、`memo_diag/`、
+    `debug_*.png` 52 张；`tests/out/` 顶层的早期读图 27 张；`readme/` 里头两版留下的 `all_*.png` 与 `clocks_<lang>.png`。
+  - `build/`：`tests/assets_source/` 与 `tests/assets_source_run1/`（取件测试的工作目录，93 MB）、`_mail_proto_mutants/`（55 MB）
+    与 `_mail_mutants/`（11 MB）两个变异体目录、`tests/` 下的 `_mut_*.exe` 与 `calendar_mut_*.exe`、探针与其输出
+    （`_tls_probe*.exe`、`_chain_probe.exe`、`_mail_dbg.exe`、`_mascot_w0.exe`、`_sslprobe/`、`probe/`——`build.py --probe`
+    的输出、`tests/` 下的 `_wic_*.exe` / `_image_runner_*.exe` / `_calc_*.exe` / `ps_probe`）、`_dotnet_tree.json`（.NET 源码树
+    清单，18 MB）、`_yukikaze.dis`（9 MB）、`_echo_sent*.bin`、`_mascot_script/settings/`、`dist/…-v2.0.zip`（改名前多打的一个；
+    `…-v2.0.0.zip` 是发布的那一个，留着）、`tests/pictures/`（测试图片）与 `tests/mail_server/`（假服务器现做的证书与私钥，
+    只用于 127.0.0.1）。
+- **B（约 11 MB）**：`tests/_scratch/` 其余的部分——227 个 `.py`、44 个 `.txt`、27 个 `.log`、17 个 `.cpp`，另有探针 exe、
+  `.ps1`、`.png` 等十来个零散文件：各配件的调试脚本、变异对照脚本与日志、协议对拍与传输排查的探针、提交说明的草稿、
+  发布准备时的调研脚本。子目录：`_dl/`（下载的参考件，2.7 MB——`syukujitsu.csv`、mingw-w64 与 Windows SDK 的头文件、
+  .NET 8 的 SslStream 源码、curl 的 schannel 后端与其发行说明；**只读过，没编译、没执行**）、`_gh_recon/`（现有仓库的
+  格式调研）、`_tools_art_preview/`（8 张总览图的旧副本）、`_mut/`（模型变异体的源码副本）、`_sslprobe/`、`_discarded/`、
+  `__pycache__/`。另有 `_crlf_check.py` 是失手留下的空文件；归档时改写本节用的 `_replace_section.py` /
+  `_leftovers_section.md` 与两份输出 `_replace_section.out` / `_show_regions.out` 也在其中。
+  **被引用、删之前要连文档一起改的九项**：`_mascot_mutants.py`（`AGENTS.md`）、`_photo_gate_control.py`、
+  `_mascot_gate_control.py`、`_mail_gate_check.py`、`_launch_window_mutants.py`、`_launch_mutants.py`（各节的阳性对照与
+  变异对照）、`_calc_agree.py`（`shoot.py` 的注释）、`_tls_probe2.cpp`（`tls.cpp` 的注释）、`_dl/`（`sspi_ext.h` 与两份文档）。
+- **C（4.6 MB）**：`_backup/yukikaze-before-rewrite.bundle` 与 `_before.txt`——`git filter-repo` 改写之前的完整历史，
+  `git bundle verify` 通过。远端与本地都已反复核对完好，但它只有这一份，删不删由用户定。
+- **D（约 60 MB）**：`tests/out/shots/` 里现用的截图——顶层 62 张交付截图、`mascot/`、`mailcheck/`、`launcher/`（其中的
+  `missing.png` 是置灰之前的旧图，已过时）、`photo/` 与 `calc/` 的菜单面板、`photo/pictures/`、`readme/`（README 预览图的
+  源）、`_launch_try/`（启动器窗口的第一轮读图，4 张）。各用例能重新生成，但这是读图验收过的那一份。
+- 通知区"幽灵"空图标：调试早期留下过约 7 个，鼠标划过或注销即消失；现在应当已经没有了，没有核实。
 
 ## 待办（按序）
 
-1. 真实桌面抽检（含导入对话框点"打开"、吉祥物与邮件检查器的托盘菜单、邮件检查器的声音与气泡、启动器的提示框 /
-   托盘菜单 / 鼠标拖动 / 启动音）。这是唯一还没做的验收，只能在用户的真实桌面上由用户来看。
-2. 遗留物等用户确认后清理（见上一节）。
-3. 待用户：要不要用原版 CD 里的文件重制壁纸 / 拼图（需要用户提供文件）。
-4. 没有排期的想法：应用内切换语言的菜单（现在只能用 `--lang` 或 INI 指定）。
+1. 遗留物：四组（见上一节）等用户说删哪几组；目前一个都没删。
+2. 待用户：要不要用原版 CD 里的文件重制壁纸 / 拼图（需要用户提供文件）。
+3. 没有排期的想法：应用内切换语言的菜单（现在只能用 `--lang` 或 INI 指定）。
+4. 没有实机验证、用户也没有逐项确认过的：Windows 10、多显示器与混合 DPI、真实账号登录与真实服务器上的 STARTTLS
+   （清单在"测试与验证边界"）。试用中发现哪里不对再提。
+
+已了结（2026-12-12）：验收——用户试用后的结论是"经测试目前功能基本正常"。
 （2026-12-10 已定：日历 EXIT、便笺 SAVE / EXIT 的小按钮**保留字母**；启动器三个缺失按钮**置灰**；许可证 **MIT**；
 双仓发布，release 只在软件仓。）

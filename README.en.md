@@ -153,7 +153,7 @@ The tests need the original files and `unicorn` (in `requirements.txt`): the ben
 
 ### Known limits
 
-- Nobody has accepted it by hand on a real desktop yet: the notification-area icons and menus, a tooltip really popping up, the sounds, the "Open" click in an import dialog were all verified on a private desktop down to the log only
+- Nothing here was accepted item by item: the maintainer tried it (2026-12-12) and found it "basically working"; the notification-area icons and menus, a tooltip really popping up, the sounds, the "Open" click in an import dialog were verified by automation on a private desktop down to the log only
 - It has only been run on Windows 11 (10.0.28000); neither Windows 10 nor multiple monitors were tried on real hardware
 - There is no in-app language menu
 
